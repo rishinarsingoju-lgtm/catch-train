@@ -1,0 +1,99 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Fog Mode - Serverless Modular Monolith Core Infrastructure
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+  AllowedOrigin:
+    Type: String
+    Default: "*" # Lock to Amplify PWA URL in Day 4 prod deploy
+
+Resources:
+  # 1. Single-Table DynamoDB (PK, SK, GSI1PK, GSI1SK, ttl)
+  FogModeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FogMode
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # 2. EventBridge Custom Bus
+  FogModeEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: fog-mode-bus
+
+  # 3. Tier-2 Push Notification Topic (Amazon SNS)
+  Tier2AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: fog-mode-tier2-alerts
+
+  # 4. HTTP API Gateway (/api/v1)
+  FogModeHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: v1
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowHeaders:
+          - Content-Type
+          - X-Session-Id
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - OPTIONS
+
+  # 5. WebSocket API Gateway (/ws)
+  FogModeWebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: FogModeWebSocketApi
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: $request.body.action
+
+Outputs:
+  TableName:
+    Description: DynamoDB Single Table Name
+    Value: !Ref FogModeTable
+  EventBusName:
+    Description: EventBridge Custom Bus Name
+    Value: !Ref FogModeEventBus
+  Tier2TopicArn:
+    Description: SNS Topic ARN for Tier-2 Escalations
+    Value: !Ref Tier2AlertsTopic
+  HttpApiUrl:
+    Description: Base URL for /api/v1 REST endpoints
+    Value: !Sub "https://${FogModeHttpApi}.execute-api.${AWS::Region}.amazonaws.com/v1"
+  WebSocketApiId:
+    Description: WebSocket API ID
+    Value: !Ref FogModeWebSocketApi

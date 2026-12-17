@@ -1,0 +1,8 @@
+node_modules/
+dist/
+build/
+.aws-sam/
+.env
+.env.local
+.DS_Store
+*.log
