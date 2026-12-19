@@ -1,0 +1,10 @@
+{
+  "name": "CATCH TRAIN",
+  "short_name": "CATCH TRAIN",
+  "description": "Indian Railways fog delay & connection survival timetable",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F6F2",
+  "theme_color": "#F7F6F2",
+  "icons": []
+}

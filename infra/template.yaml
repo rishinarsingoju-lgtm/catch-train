@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: Fog Mode - Serverless Modular Monolith Core Infrastructure
+Description: catch-train - Serverless Modular Monolith Core Infrastructure (ap-southeast-2)
 
 Parameters:
   Environment:
@@ -8,35 +8,60 @@ Parameters:
     Default: dev
   AllowedOrigin:
     Type: String
-    Default: "*" # Lock to Amplify PWA URL in Day 4 prod deploy
+    Default: "*"
+  DemoMode:
+    Type: String
+    Default: "false"
+
+Globals:
+  Function:
+    Runtime: python3.12
+    CodeUri: ../
+    Timeout: 30
+    MemorySize: 256
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        TABLE_NAME:
+          Ref: CatchTrainTable
+        EVENT_BUS_NAME:
+          Ref: CatchTrainEventBus
+        AWS_REGION: ap-southeast-2
+        ENVIRONMENT:
+          Ref: Environment
+        DEMO_MODE:
+          Ref: DemoMode
 
 Resources:
-  # 1. Single-Table DynamoDB (PK, SK, GSI1PK, GSI1SK, ttl)
-  FogModeTable:
+  # --------------------------------------------------------------------------
+  # 1. Single-Table DynamoDB (pk, sk, gsi1pk, gsi1sk, ttl)
+  # --------------------------------------------------------------------------
+  CatchTrainTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: FogMode
+      TableName: catch-train
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
-        - AttributeName: PK
+        - AttributeName: pk
           AttributeType: S
-        - AttributeName: SK
+        - AttributeName: sk
           AttributeType: S
-        - AttributeName: GSI1PK
+        - AttributeName: gsi1pk
           AttributeType: S
-        - AttributeName: GSI1SK
+        - AttributeName: gsi1sk
           AttributeType: S
       KeySchema:
-        - AttributeName: PK
+        - AttributeName: pk
           KeyType: HASH
-        - AttributeName: SK
+        - AttributeName: sk
           KeyType: RANGE
       GlobalSecondaryIndexes:
         - IndexName: GSI1
           KeySchema:
-            - AttributeName: GSI1PK
+            - AttributeName: gsi1pk
               KeyType: HASH
-            - AttributeName: GSI1SK
+            - AttributeName: gsi1sk
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
@@ -44,26 +69,33 @@ Resources:
         AttributeName: ttl
         Enabled: true
 
+  # --------------------------------------------------------------------------
   # 2. EventBridge Custom Bus
-  FogModeEventBus:
+  # --------------------------------------------------------------------------
+  CatchTrainEventBus:
     Type: AWS::Events::EventBus
     Properties:
-      Name: fog-mode-bus
+      Name: catch-train-bus
 
-  # 3. Tier-2 Push Notification Topic (Amazon SNS)
-  Tier2AlertsTopic:
+  # --------------------------------------------------------------------------
+  # 3. SNS Topic for Tier-2 Escalations
+  # --------------------------------------------------------------------------
+  CatchTrainAlertsTopic:
     Type: AWS::SNS::Topic
     Properties:
-      TopicName: fog-mode-tier2-alerts
+      TopicName: catch-train-alerts
 
-  # 4. HTTP API Gateway (/api/v1)
-  FogModeHttpApi:
+  # --------------------------------------------------------------------------
+  # 4. HTTP API Gateway v2 (/v1)
+  # --------------------------------------------------------------------------
+  CatchTrainHttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
+      Name: catch-train-http-api
       StageName: v1
       CorsConfiguration:
         AllowOrigins:
-          - !Ref AllowedOrigin
+          - Ref: AllowedOrigin
         AllowHeaders:
           - Content-Type
           - X-Session-Id
@@ -73,27 +105,462 @@ Resources:
           - PATCH
           - OPTIONS
 
-  # 5. WebSocket API Gateway (/ws)
-  FogModeWebSocketApi:
+  # --------------------------------------------------------------------------
+  # 5. WebSocket API Gateway v2 (/ws)
+  # --------------------------------------------------------------------------
+  CatchTrainWsApi:
     Type: AWS::ApiGatewayV2::Api
     Properties:
-      Name: FogModeWebSocketApi
+      Name: catch-train-ws-api
       ProtocolType: WEBSOCKET
       RouteSelectionExpression: $request.body.action
 
+  CatchTrainWsIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId:
+        Ref: CatchTrainWsApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri:
+        Fn::Sub: "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${RealtimePushFn.Arn}/invocations"
+
+  CatchTrainWsConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId:
+        Ref: CatchTrainWsApi
+      RouteKey: $connect
+      AuthorizationType: NONE
+      Target:
+        Fn::Sub: "integrations/${CatchTrainWsIntegration}"
+
+  CatchTrainWsDisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId:
+        Ref: CatchTrainWsApi
+      RouteKey: $disconnect
+      AuthorizationType: NONE
+      Target:
+        Fn::Sub: "integrations/${CatchTrainWsIntegration}"
+
+  CatchTrainWsDefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId:
+        Ref: CatchTrainWsApi
+      RouteKey: $default
+      AuthorizationType: NONE
+      Target:
+        Fn::Sub: "integrations/${CatchTrainWsIntegration}"
+
+  CatchTrainWsDeployment:
+    Type: AWS::ApiGatewayV2::Deployment
+    DependsOn:
+      - CatchTrainWsConnectRoute
+      - CatchTrainWsDisconnectRoute
+      - CatchTrainWsDefaultRoute
+    Properties:
+      ApiId:
+        Ref: CatchTrainWsApi
+
+  CatchTrainWsStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId:
+        Ref: CatchTrainWsApi
+      DeploymentId:
+        Ref: CatchTrainWsDeployment
+      StageName: v1
+
+  RealtimePushWsPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Ref: RealtimePushFn
+      Principal: apigateway.amazonaws.com
+      SourceArn:
+        Fn::Sub: "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${CatchTrainWsApi}/*/*"
+
+  # --------------------------------------------------------------------------
+  # 6. 10 Python 3.12 Lambda Functions (Isolated Vertical Slices)
+  # --------------------------------------------------------------------------
+  JourneyManagerFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-journey-manager
+      Handler: slices/journey-manager/handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              Ref: CatchTrainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName:
+              Ref: CatchTrainEventBus
+      Events:
+        CreateJourney:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys
+            Method: POST
+        ListJourneys:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys
+            Method: GET
+        GetJourney:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}
+            Method: GET
+        CompleteJourney:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/complete
+            Method: POST
+        UpdatePreferences:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/users/me/preferences
+            Method: PATCH
+        OnJourneyStateEvents:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName:
+              Ref: CatchTrainEventBus
+            Pattern:
+              source:
+                - catch-train
+              detail-type:
+                - ConnectionRiskEvaluated
+                - AlertEscalated
+                - BookingConfirmed
+
+  TelemetryIngestFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-telemetry-ingest
+      Handler: slices/telemetry-ingest/handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              Ref: CatchTrainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName:
+              Ref: CatchTrainEventBus
+      Events:
+        GetTrainStatus:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/trains/{no}/status
+            Method: GET
+        PostGpsPing:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/telemetry/gps
+            Method: POST
+
+  ConnectionRiskFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-connection-risk
+      Handler: slices/connection-risk/handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              Ref: CatchTrainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName:
+              Ref: CatchTrainEventBus
+      Events:
+        GetJourneyRisk:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/risk
+            Method: GET
+        OnTelemetryIngested:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName:
+              Ref: CatchTrainEventBus
+            Pattern:
+              source:
+                - catch-train
+              detail-type:
+                - TelemetryIngested
+
+  AlertLifecycleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-alert-lifecycle
+      Handler: slices/alert-lifecycle/handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              Ref: CatchTrainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName:
+              Ref: CatchTrainEventBus
+      Events:
+        ListJourneyAlerts:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/alerts
+            Method: GET
+        AckJourneyAlert:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/alerts/{aid}/ack
+            Method: POST
+        AckAlertDirect:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/alerts/{id}/ack
+            Method: POST
+        OnConnectionRiskEvaluated:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName:
+              Ref: CatchTrainEventBus
+            Pattern:
+              source:
+                - catch-train
+              detail-type:
+                - ConnectionRiskEvaluated
+
+  EscalationOrchestratorFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-escalation-orchestrator
+      Handler: slices/escalation-orchestrator/handler.lambda_handler
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN:
+            Ref: CatchTrainAlertsTopic
+          SNS_TOPIC_NAME: catch-train-alerts
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              Ref: CatchTrainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName:
+              Ref: CatchTrainEventBus
+        - SNSPublishMessagePolicy:
+            TopicName:
+              Fn::GetAtt:
+                - CatchTrainAlertsTopic
+                - TopicName
+      Events:
+        OnAlertTriggered:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName:
+              Ref: CatchTrainEventBus
+            Pattern:
+              source:
+                - catch-train
+              detail-type:
+                - AlertTriggered
+
+  RecoveryPlannerFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-recovery-planner
+      Handler: slices/recovery-planner/handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              Ref: CatchTrainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName:
+              Ref: CatchTrainEventBus
+      Events:
+        GetAlternatives:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/alternatives
+            Method: GET
+        SelectAlternative:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/alternatives/select
+            Method: POST
+        ConfirmAlternative:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/alternatives/{pid}/confirm
+            Method: POST
+        TriggerPlanB:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/plan-b
+            Method: POST
+        ConfirmPlanB:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/plan-b/confirm
+            Method: POST
+        OnAlertEscalated:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName:
+              Ref: CatchTrainEventBus
+            Pattern:
+              source:
+                - catch-train
+              detail-type:
+                - AlertEscalated
+
+  RealtimePushFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-realtime-push
+      Handler: slices/realtime-push/handler.lambda_handler
+      Environment:
+        Variables:
+          WEBSOCKET_ENDPOINT:
+            Fn::Sub: "https://${CatchTrainWsApi}.execute-api.${AWS::Region}.amazonaws.com/v1"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              Ref: CatchTrainTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - execute-api:ManageConnections
+              Resource:
+                Fn::Sub: "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${CatchTrainWsApi}/v1/POST/@connections/*"
+      Events:
+        OnRealtimePushEvents:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName:
+              Ref: CatchTrainEventBus
+            Pattern:
+              source:
+                - catch-train
+              detail-type:
+                - ConnectionRiskEvaluated
+                - AlertTriggered
+                - AlertEscalated
+                - BookingConfirmed
+                - PlanBGenerated
+
+  StationAssistFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-station-assist
+      Handler: slices/station-assist/handler.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName:
+              Ref: CatchTrainTable
+      Events:
+        GetStationLayout:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/stations/{code}/layout
+            Method: GET
+
+  JourneyCircleFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-journey-circle
+      Handler: slices/journey-circle/handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName:
+              Ref: CatchTrainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName:
+              Ref: CatchTrainEventBus
+      Events:
+        CreateShareLink:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/journeys/{id}/share
+            Method: POST
+        GetSharedJourney:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/shared/{token}
+            Method: GET
+
+  DisruptionSimulatorFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catch-train-disruption-simulator
+      Handler: slices/disruption-simulator/simulator.lambda_handler
+      Policies:
+        - EventBridgePutEventsPolicy:
+            EventBusName:
+              Ref: CatchTrainEventBus
+      Events:
+        RunSimulation:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: CatchTrainHttpApi
+            Path: /api/v1/simulator/run
+            Method: POST
+
 Outputs:
+  HttpApiUrl:
+    Description: Base URL for /api/v1 HTTP API Gateway v2 endpoints
+    Value:
+      Fn::Sub: "https://${CatchTrainHttpApi}.execute-api.${AWS::Region}.amazonaws.com/v1"
+  WebSocketApiUrl:
+    Description: WebSocket API Gateway v2 WSS endpoint URL
+    Value:
+      Fn::Sub: "wss://${CatchTrainWsApi}.execute-api.${AWS::Region}.amazonaws.com/v1"
   TableName:
     Description: DynamoDB Single Table Name
-    Value: !Ref FogModeTable
+    Value:
+      Ref: CatchTrainTable
   EventBusName:
     Description: EventBridge Custom Bus Name
-    Value: !Ref FogModeEventBus
-  Tier2TopicArn:
+    Value:
+      Ref: CatchTrainEventBus
+  AlertsTopicArn:
     Description: SNS Topic ARN for Tier-2 Escalations
-    Value: !Ref Tier2AlertsTopic
-  HttpApiUrl:
-    Description: Base URL for /api/v1 REST endpoints
-    Value: !Sub "https://${FogModeHttpApi}.execute-api.${AWS::Region}.amazonaws.com/v1"
-  WebSocketApiId:
-    Description: WebSocket API ID
-    Value: !Ref FogModeWebSocketApi
+    Value:
+      Ref: CatchTrainAlertsTopic

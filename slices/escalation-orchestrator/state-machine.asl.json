@@ -1,0 +1,155 @@
+{
+  "Comment": "catch-train Tier-1 -> Wait -> Check Acked? -> Cancel OR Parallel (Tier-2 SNS + Plan B Trigger)",
+  "StartAt": "EvaluateInitialPolicy",
+  "States": {
+    "EvaluateInitialPolicy": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${EscalationOrchestratorFunctionArn}",
+        "Payload": {
+          "action": "check_and_escalate",
+          "journeyId.$": "$.journeyId",
+          "alertId.$": "$.alertId",
+          "riskLevel.$": "$.riskLevel",
+          "triggeredAt.$": "$.triggeredAt",
+          "correlationId.$": "$.correlationId",
+          "demoMode.$": "$.demoMode"
+        }
+      },
+      "ResultSelector": {
+        "action.$": "$.Payload.action",
+        "waitSeconds.$": "$.Payload.waitSeconds",
+        "shouldCancel.$": "$.Payload.shouldCancel",
+        "shouldEscalate.$": "$.Payload.shouldEscalate",
+        "shouldTriggerPlanB.$": "$.Payload.shouldTriggerPlanB",
+        "journeyId.$": "$.Payload.journeyId",
+        "alertId.$": "$.Payload.alertId",
+        "riskLevel.$": "$.Payload.riskLevel"
+      },
+      "ResultPath": "$.policy",
+      "Next": "PreWaitChoice"
+    },
+    "PreWaitChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.policy.shouldCancel",
+          "BooleanEquals": true,
+          "Next": "EscalationCancelled"
+        },
+        {
+          "Variable": "$.policy.shouldEscalate",
+          "BooleanEquals": true,
+          "Next": "ParallelTier2AndPlanB"
+        }
+      ],
+      "Default": "WaitAckWindow"
+    },
+    "WaitAckWindow": {
+      "Type": "Wait",
+      "SecondsPath": "$.policy.waitSeconds",
+      "Next": "CheckAlertAcked"
+    },
+    "CheckAlertAcked": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${EscalationOrchestratorFunctionArn}",
+        "Payload": {
+          "action": "check_and_escalate",
+          "journeyId.$": "$.journeyId",
+          "alertId.$": "$.alertId",
+          "riskLevel.$": "$.riskLevel",
+          "triggeredAt.$": "$.triggeredAt",
+          "correlationId.$": "$.correlationId",
+          "demoMode.$": "$.demoMode"
+        }
+      },
+      "ResultSelector": {
+        "action.$": "$.Payload.action",
+        "shouldCancel.$": "$.Payload.shouldCancel",
+        "shouldEscalate.$": "$.Payload.shouldEscalate",
+        "shouldTriggerPlanB.$": "$.Payload.shouldTriggerPlanB"
+      },
+      "ResultPath": "$.policy",
+      "Next": "IsAckedOrExpired"
+    },
+    "IsAckedOrExpired": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.policy.shouldCancel",
+          "BooleanEquals": true,
+          "Next": "EscalationCancelled"
+        },
+        {
+          "Variable": "$.policy.shouldEscalate",
+          "BooleanEquals": true,
+          "Next": "ParallelTier2AndPlanB"
+        }
+      ],
+      "Default": "EscalationCancelled"
+    },
+    "ParallelTier2AndPlanB": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "PublishTier2SnsAndEscalation",
+          "States": {
+            "PublishTier2SnsAndEscalation": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${EscalationOrchestratorFunctionArn}",
+                "Payload": {
+                  "action": "publish_tier2",
+                  "journeyId.$": "$.journeyId",
+                  "alertId.$": "$.alertId",
+                  "riskLevel.$": "$.riskLevel",
+                  "triggeredAt.$": "$.triggeredAt",
+                  "correlationId.$": "$.correlationId",
+                  "shouldTriggerPlanB.$": "$.policy.shouldTriggerPlanB"
+                }
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "EmitPlanBTriggerEvent",
+          "States": {
+            "EmitPlanBTriggerEvent": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::events:putEvents",
+              "Parameters": {
+                "Entries": [
+                  {
+                    "EventBusName": "catch-train-bus",
+                    "Source": "catch-train",
+                    "DetailType": "PlanBTriggerRequested",
+                    "Detail": {
+                      "journeyId.$": "$.journeyId",
+                      "alertId.$": "$.alertId",
+                      "riskLevel.$": "$.riskLevel",
+                      "correlationId.$": "$.correlationId",
+                      "triggerReason": "TIER2_ESCALATION"
+                    }
+                  }
+                ]
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "EscalationCompleted"
+    },
+    "EscalationCancelled": {
+      "Type": "Succeed"
+    },
+    "EscalationCompleted": {
+      "Type": "Succeed"
+    }
+  }
+}

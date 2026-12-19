@@ -6,3 +6,6 @@ build/
 .env.local
 .DS_Store
 *.log
+__pycache__/
+*.pyc
+.venv/
