@@ -460,9 +460,16 @@ def _handle_create_journey(
             503, {"error": {"code": "TRAIN_FEED_NOT_CONFIGURED", "message": str(exc)}}
         )
     except TrainFeedLookupError as exc:
-        return _json_response(
-            502, {"error": {"code": "TRAIN_FEED_LOOKUP_FAILED", "message": str(exc)}}
-        )
+        err_body: dict[str, Any] = {
+            "code": getattr(exc, "error_code", None) or "TRAIN_FEED_LOOKUP_FAILED",
+            "message": str(exc),
+        }
+        if getattr(exc, "run_days", None):
+            err_body["runDays"] = exc.run_days
+        if getattr(exc, "candidates", None):
+            err_body["candidates"] = exc.candidates
+        http_status = int(getattr(exc, "status_code", None) or 502)
+        return _json_response(http_status, {"error": err_body})
     except JourneyValidationError as exc:
         return _json_response(
             400, {"error": {"code": "VALIDATION_ERROR", "message": str(exc)}}

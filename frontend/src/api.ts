@@ -49,6 +49,32 @@ export function loadOfflineSnapshot(): OfflineSnapshot | null {
   }
 }
 
+function sanitizeApiError(rawMsg: unknown, status: number): string {
+  const msg = typeof rawMsg === 'string' ? rawMsg.trim() : '';
+  if (!msg) {
+    if (status === 401 || status === 403) return 'Session expired. Please reload and try again.';
+    if (status === 404) return 'Requested journey or train could not be found.';
+    return 'Unable to complete this request right now. Please try again.';
+  }
+  // Never show raw embedded JSON or "Railway API HTTP xxx:" prefixes to passengers
+  const jsonStart = msg.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(msg.slice(jsonStart)) as {
+        error?: { message?: string };
+        message?: string;
+      };
+      const inner = parsed?.error?.message || parsed?.message;
+      if (inner && typeof inner === 'string') return inner.trim();
+    } catch {
+      const prefix = msg.slice(0, jsonStart).replace(/[:\-\s]+$/, '').trim();
+      if (prefix && !prefix.startsWith('Railway API HTTP')) return prefix;
+      return 'Could not verify train schedule for the selected route and date.';
+    }
+  }
+  return msg.replace(/^Railway API HTTP \d+\s*\([^)]*\):\s*/i, '').trim();
+}
+
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const sessionId = getSessionId();
   const headers = new Headers(init.headers);
@@ -64,10 +90,8 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const message =
-      (data && data.error && data.error.message) ||
-      `Request failed (${res.status})`;
-    throw new Error(message);
+    const rawMessage = data && data.error && data.error.message;
+    throw new Error(sanitizeApiError(rawMessage, res.status));
   }
   return data as T;
 }

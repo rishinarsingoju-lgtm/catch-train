@@ -38,6 +38,21 @@ class TrainFeedConfigError(TrainFeedError):
 class TrainFeedLookupError(TrainFeedError):
     """Raised when live train schedule/status lookup fails or returns incomplete data."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "TRAIN_FEED_LOOKUP_FAILED",
+        status_code: int | None = None,
+        run_days: list[str] | None = None,
+        candidates: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+        self.run_days = run_days
+        self.candidates = candidates
+
 
 @dataclass(frozen=True, slots=True)
 class LiveLegScheduleAndStatus:
@@ -80,11 +95,93 @@ def _normalize_base_url(raw_url: str | None) -> tuple[str, Literal["RAILCORE", "
     return cleaned, provider
 
 
+def _format_provider_http_error(
+    status: int,
+    raw_body: str,
+    *,
+    train_no: str,
+    service_date: str,
+) -> TrainFeedLookupError:
+    """Parse provider error JSON into a clean, user-friendly TrainFeedLookupError."""
+    parsed: dict[str, Any] = {}
+    try:
+        loaded = json.loads(raw_body)
+        if isinstance(loaded, dict):
+            parsed = loaded
+    except ValueError:
+        parsed = {}
+
+    err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+    details = err_obj.get("details") if isinstance(err_obj.get("details"), dict) else err_obj
+    raw_code = str(err_obj.get("code") or parsed.get("code") or "").strip().upper()
+    raw_msg = str(err_obj.get("message") or parsed.get("message") or "").strip()
+
+    run_days_raw = (
+        (details.get("runDays") if isinstance(details, dict) else None)
+        or err_obj.get("runDays")
+        or parsed.get("runDays")
+    )
+    run_days = (
+        [str(d).strip() for d in run_days_raw if str(d).strip()]
+        if isinstance(run_days_raw, list)
+        else None
+    )
+
+    cand_raw = (
+        (details.get("candidates") if isinstance(details, dict) else None)
+        or err_obj.get("candidates")
+        or parsed.get("candidates")
+    )
+    candidates = (
+        [str(c).strip() for c in cand_raw if str(c).strip()]
+        if isinstance(cand_raw, list)
+        else None
+    )
+
+    if raw_code == "TRAIN_NOT_RUNNING" or "not running" in raw_msg.lower():
+        days_text = ", ".join(d.title() for d in run_days) if run_days else "check schedule"
+        friendly = f"Train {train_no} does not run on {service_date}. Valid days: {days_text}."
+        return TrainFeedLookupError(
+            friendly,
+            error_code="TRAIN_NOT_RUNNING",
+            status_code=422,
+            run_days=run_days,
+            candidates=candidates,
+        )
+
+    if status == 404 or raw_code in {"TRAIN_NOT_FOUND", "NOT_FOUND"}:
+        return TrainFeedLookupError(
+            f"Train {train_no} was not found. Please check the train number.",
+            error_code=raw_code or "TRAIN_NOT_FOUND",
+            status_code=404,
+            run_days=run_days,
+            candidates=candidates,
+        )
+
+    if status in {401, 403}:
+        return TrainFeedLookupError(
+            "Railway feed authentication failed. Please check the configured API key.",
+            error_code="TRAIN_FEED_UNAUTHORIZED",
+            status_code=502,
+        )
+
+    clean_msg = raw_msg or f"Unable to fetch live details for Train {train_no} right now. Please try again."
+    return TrainFeedLookupError(
+        clean_msg,
+        error_code=raw_code or "TRAIN_FEED_LOOKUP_FAILED",
+        status_code=422 if 400 <= status < 500 else 502,
+        run_days=run_days,
+        candidates=candidates,
+    )
+
+
 def _http_get_json(
     url: str,
     *,
     headers: dict[str, str],
     timeout_seconds: float,
+    train_no: str = "",
+    service_date: str = "",
 ) -> dict[str, Any]:
     req = Request(url, headers=headers, method="GET")
     try:
@@ -92,20 +189,34 @@ def _http_get_json(
             status = getattr(resp, "status", 200)
             body = resp.read().decode("utf-8", errors="replace")
             if status >= 400:
-                raise TrainFeedLookupError(f"Railway API returned HTTP {status} for {url}")
+                raise _format_provider_http_error(
+                    status, body, train_no=train_no, service_date=service_date
+                )
             parsed = json.loads(body)
     except HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:240]
-        raise TrainFeedLookupError(
-            f"Railway API HTTP {exc.code} ({exc.reason}): {err_body or url}"
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise _format_provider_http_error(
+            exc.code, err_body, train_no=train_no, service_date=service_date
         ) from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        raise TrainFeedLookupError(f"Railway API request failed: {exc}") from exc
-    except ValueError as exc:
-        raise TrainFeedLookupError(f"Railway API returned invalid JSON: {exc}") from exc
+    except (URLError, TimeoutError, OSError):
+        raise TrainFeedLookupError(
+            f"Could not reach the railway data service for Train {train_no}. Please try again.",
+            error_code="TRAIN_FEED_UNREACHABLE",
+            status_code=502,
+        )
+    except ValueError:
+        raise TrainFeedLookupError(
+            f"Received an invalid response from the railway data service for Train {train_no}.",
+            error_code="TRAIN_FEED_INVALID_RESPONSE",
+            status_code=502,
+        )
 
     if not isinstance(parsed, dict):
-        raise TrainFeedLookupError("Railway API returned unexpected non-object JSON payload.")
+        raise TrainFeedLookupError(
+            f"Received an unexpected response for Train {train_no}.",
+            error_code="TRAIN_FEED_INVALID_RESPONSE",
+            status_code=502,
+        )
     return parsed
 
 
@@ -248,7 +359,13 @@ def fetch_leg_schedule_and_live(
             "X-RailCore-Key": resolved_key,
         }
         url = f"{resolved_base}/trains/{quote(clean_train)}/live?date={quote(service_date)}"
-        raw_live = _http_get_json(url, headers=headers, timeout_seconds=timeout_seconds)
+        raw_live = _http_get_json(
+            url,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            train_no=clean_train,
+            service_date=service_date,
+        )
         merged = _unwrap_payload(raw_live)
         sched_stops: list[dict[str, Any]] = []
     else:
@@ -259,8 +376,20 @@ def fetch_leg_schedule_and_live(
         }
         sched_url = f"{resolved_base}/trains/{quote(clean_train)}"
         live_url = f"{resolved_base}/trains/{quote(clean_train)}/live?date={quote(service_date)}"
-        raw_sched = _http_get_json(sched_url, headers=headers, timeout_seconds=timeout_seconds)
-        raw_live = _http_get_json(live_url, headers=headers, timeout_seconds=timeout_seconds)
+        raw_sched = _http_get_json(
+            sched_url,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            train_no=clean_train,
+            service_date=service_date,
+        )
+        raw_live = _http_get_json(
+            live_url,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            train_no=clean_train,
+            service_date=service_date,
+        )
         sched_data = _unwrap_payload(raw_sched)
         live_data = _unwrap_payload(raw_live)
         sched_stops = _extract_stops(sched_data)
@@ -269,8 +398,17 @@ def fetch_leg_schedule_and_live(
             merged["route"] = sched_stops
 
     stops = _extract_stops(merged)
-    from_stop = next((s for s in stops if _stop_code(s) == from_code), None)
-    to_stop = next((s for s in stops if _stop_code(s) == to_code), None)
+    from_idx = next((i for i, s in enumerate(stops) if _stop_code(s) == from_code), None)
+    to_idx = next((i for i, s in enumerate(stops) if _stop_code(s) == to_code), None)
+    from_stop = stops[from_idx] if from_idx is not None else None
+    to_stop = stops[to_idx] if to_idx is not None else None
+
+    if stops and (from_idx is None or to_idx is None or from_idx >= to_idx):
+        raise TrainFeedLookupError(
+            f"Train {clean_train} does not operate from {from_code} to {to_code} on {service_date}. Check train direction or station codes.",
+            error_code="INVALID_SEGMENT",
+            status_code=422,
+        )
 
     # Check if /live returned data for the requested service_date; if /live ignored date,
     # compute departure/arrival from requested service_date + day offsets instead.
@@ -348,8 +486,9 @@ def fetch_leg_schedule_and_live(
 
     if not dep_iso or not arr_iso:
         raise TrainFeedLookupError(
-            f"{provider} did not return scheduled times for Train {clean_train} "
-            f"between {from_code} and {to_code} on {service_date}."
+            f"Train {clean_train} does not operate from {from_code} to {to_code} on {service_date}. Check train direction or station codes.",
+            error_code="INVALID_SEGMENT",
+            status_code=422,
         )
 
     # Overnight arrival guard if provider omitted dayCount

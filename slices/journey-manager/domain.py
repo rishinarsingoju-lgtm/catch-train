@@ -293,7 +293,7 @@ def build_and_validate_journey(
         leg2_dep = parse_utc(leg2.scheduled_departure)
         if leg2_dep <= leg1_arr:
             raise JourneyValidationError(
-                "Connecting leg 2 scheduledDeparture must be after leg 1 scheduledArrival."
+                f"Connecting train {leg2.train_no} departs {leg2.from_station_code} before train {leg1.train_no} arrives."
             )
 
     prefs = validate_preferences(raw_preferences)
