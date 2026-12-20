@@ -73,6 +73,8 @@ def _normalize_base_url(raw_url: str | None) -> tuple[str, Literal["RAILCORE", "
         return DEFAULT_RAILCORE_BASE_URL, "RAILCORE"
     provider = detect_provider(raw)
     cleaned = raw.rstrip("/")
+    # Strip any sample endpoint suffix like /trains/12919/live so we always have API base
+    cleaned = re.sub(r"/trains/.*$", "", cleaned)
     return cleaned, provider
 
 
@@ -178,13 +180,20 @@ def _stop_code(stop: dict[str, Any]) -> str:
     return ""
 
 
-def _stop_day_offset(stop: dict[str, Any]) -> int:
-    for k in ("day", "dayCount", "dayNumber", "day_offset", "dayOffset"):
+def _stop_day_offset(stop: dict[str, Any], *, kind: Literal["dep", "arr"] = "dep") -> int:
+    keys = (
+        ("departureDay", "departure_day", "day", "dayCount", "dayNumber", "day_offset", "dayOffset")
+        if kind == "dep"
+        else ("arrivalDay", "arrival_day", "day", "dayCount", "dayNumber", "day_offset", "dayOffset")
+    )
+    for k in keys:
         v = stop.get(k)
         if v is not None:
             try:
                 num = int(v)
-                return max(0, num - 1) if k in {"day", "dayCount", "dayNumber"} and num >= 1 else max(0, num)
+                if k in {"departureDay", "departure_day", "arrivalDay", "arrival_day", "day", "dayCount", "dayNumber"} and num >= 1:
+                    return num - 1
+                return max(0, num)
             except (TypeError, ValueError):
                 pass
     return 0
@@ -236,9 +245,10 @@ def fetch_leg_schedule_and_live(
             "User-Agent": "catch-train/1.0",
             "X-RailCore-Key": resolved_key,
         }
-        url = f"{resolved_base}/trains/{quote(clean_train)}/live"
+        url = f"{resolved_base}/trains/{quote(clean_train)}/live?date={quote(service_date)}"
         raw_live = _http_get_json(url, headers=headers, timeout_seconds=timeout_seconds)
         merged = _unwrap_payload(raw_live)
+        sched_stops: list[dict[str, Any]] = []
     else:
         headers = {
             "Accept": "application/json",
@@ -246,54 +256,80 @@ def fetch_leg_schedule_and_live(
             "Authorization": f"Bearer {resolved_key}",
         }
         sched_url = f"{resolved_base}/trains/{quote(clean_train)}"
-        live_url = f"{resolved_base}/trains/{quote(clean_train)}/live"
+        live_url = f"{resolved_base}/trains/{quote(clean_train)}/live?date={quote(service_date)}"
         raw_sched = _http_get_json(sched_url, headers=headers, timeout_seconds=timeout_seconds)
         raw_live = _http_get_json(live_url, headers=headers, timeout_seconds=timeout_seconds)
         sched_data = _unwrap_payload(raw_sched)
         live_data = _unwrap_payload(raw_live)
+        sched_stops = _extract_stops(sched_data)
         merged = {**sched_data, **live_data}
-        if not _extract_stops(merged) and _extract_stops(sched_data):
-            merged["route"] = _extract_stops(sched_data)
+        if not _extract_stops(merged) and sched_stops:
+            merged["route"] = sched_stops
 
     stops = _extract_stops(merged)
     from_stop = next((s for s in stops if _stop_code(s) == from_code), None)
     to_stop = next((s for s in stops if _stop_code(s) == to_code), None)
 
+    # Check if /live returned data for the requested service_date; if /live ignored date,
+    # compute departure/arrival from requested service_date + day offsets instead.
+    live_start_date = str(merged.get("startDate") or "").strip()
+    use_iso_from_live = not live_start_date or live_start_date == service_date
+
     dep_iso: str | None = None
     arr_iso: str | None = None
     if from_stop is not None:
-        dep_raw = _first_present(
-            from_stop,
-            (
-                "scheduledDeparture",
-                "scheduled_departure",
-                "departureTime",
-                "departure_time",
-                "std",
-                "schDep",
-                "dep",
-                "departure",
-            ),
+        dep_raw = (
+            _first_present(
+                from_stop,
+                (
+                    "scheduledDeparture",
+                    "scheduled_departure",
+                    "departureTime",
+                    "departure_time",
+                    "std",
+                    "schDep",
+                    "dep",
+                    "departure",
+                ),
+            )
+            if use_iso_from_live
+            else _first_present(from_stop, ("departure", "std", "schDep", "dep"))
         )
+        if not use_iso_from_live and dep_raw is None:
+            raw_iso = _first_present(from_stop, ("scheduledDeparture", "scheduled_departure"))
+            if raw_iso and "T" in str(raw_iso):
+                dep_raw = str(raw_iso).split("T", 1)[1][:8]
         dep_iso = _parse_time_to_utc(
-            dep_raw, service_date=service_date, day_offset=_stop_day_offset(from_stop)
+            dep_raw,
+            service_date=service_date,
+            day_offset=_stop_day_offset(from_stop, kind="dep"),
         )
     if to_stop is not None:
-        arr_raw = _first_present(
-            to_stop,
-            (
-                "scheduledArrival",
-                "scheduled_arrival",
-                "arrivalTime",
-                "arrival_time",
-                "sta",
-                "schArr",
-                "arr",
-                "arrival",
-            ),
+        arr_raw = (
+            _first_present(
+                to_stop,
+                (
+                    "scheduledArrival",
+                    "scheduled_arrival",
+                    "arrivalTime",
+                    "arrival_time",
+                    "sta",
+                    "schArr",
+                    "arr",
+                    "arrival",
+                ),
+            )
+            if use_iso_from_live
+            else _first_present(to_stop, ("arrival", "sta", "schArr", "arr"))
         )
+        if not use_iso_from_live and arr_raw is None:
+            raw_iso = _first_present(to_stop, ("scheduledArrival", "scheduled_arrival"))
+            if raw_iso and "T" in str(raw_iso):
+                arr_raw = str(raw_iso).split("T", 1)[1][:8]
         arr_iso = _parse_time_to_utc(
-            arr_raw, service_date=service_date, day_offset=_stop_day_offset(to_stop)
+            arr_raw,
+            service_date=service_date,
+            day_offset=_stop_day_offset(to_stop, kind="arr"),
         )
 
     # Top-level fallback only if provider returned a direct leg response without route array
@@ -333,6 +369,11 @@ def fetch_leg_schedule_and_live(
         )
 
     loc = merged.get("currentLocation") if isinstance(merged.get("currentLocation"), dict) else {}
+    curr_stn = _first_present(
+        merged, ("currentStationCode", "currentStation", "lastStationCode", "stationCode")
+    ) or _first_present(loc, ("stationCode", "code"))
+    curr_stn_upper = str(curr_stn).strip().upper() if curr_stn else None
+
     lat = _to_float_or_none(
         _first_present(merged, ("lat", "latitude"))
         or _first_present(loc, ("lat", "latitude"))
@@ -341,28 +382,34 @@ def fetch_leg_schedule_and_live(
         _first_present(merged, ("lng", "lon", "longitude"))
         or _first_present(loc, ("lng", "lon", "longitude"))
     )
+    if (lat is None or lng is None) and sched_stops:
+        target_code = curr_stn_upper or from_code
+        coord_stop = next((s for s in sched_stops if _stop_code(s) == target_code), None)
+        if coord_stop and isinstance(coord_stop.get("station"), dict):
+            stn_obj = coord_stop["station"]
+            lat = lat if lat is not None else _to_float_or_none(stn_obj.get("lat"))
+            lng = lng if lng is not None else _to_float_or_none(stn_obj.get("lng"))
 
     delay_val = _to_float_or_none(
         _first_present(
             merged,
             ("delayMinutes", "delay_minutes", "lateByMinutes", "delayMins", "delay"),
         )
+        or _first_present(loc, ("delayMinutes", "delay"))
     )
     speed_val = _to_float_or_none(
         _first_present(merged, ("speedKmph", "speed_kmph", "currentSpeed", "speed"))
+        or _first_present(loc, ("speedKmh", "speedKmph", "speed"))
     )
 
     obs_raw = _first_present(
-        merged, ("observedAt", "updatedAt", "lastUpdated", "isoTs", "timestamp")
+        merged, ("lastUpdatedAt", "observedAt", "updatedAt", "lastUpdated", "isoTs", "timestamp")
     )
     observed_at = (
         _parse_time_to_utc(obs_raw, service_date=service_date)
         or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     )
 
-    curr_stn = _first_present(
-        merged, ("currentStationCode", "currentStation", "lastStationCode", "stationCode")
-    )
     train_name = _first_present(merged, ("trainName", "train_name", "name"))
 
     return LiveLegScheduleAndStatus(
@@ -379,7 +426,7 @@ def fetch_leg_schedule_and_live(
         speed_kmph=speed_val,
         latitude=lat,
         longitude=lng,
-        current_station_code=str(curr_stn).strip().upper() if curr_stn else None,
+        current_station_code=curr_stn_upper,
         observed_at=observed_at,
     )
 
@@ -407,7 +454,7 @@ def fetch_train_live_position(
     else:
         headers["Authorization"] = f"Bearer {resolved_key}"
 
-    url = f"{resolved_base}/trains/{quote(clean_train)}/live"
+    url = f"{resolved_base}/trains/{quote(clean_train)}/live?date={quote(service_date)}"
     try:
         raw = _http_get_json(url, headers=headers, timeout_seconds=timeout_seconds)
     except TrainFeedError:
@@ -415,6 +462,10 @@ def fetch_train_live_position(
 
     data = _unwrap_payload(raw)
     loc = data.get("currentLocation") if isinstance(data.get("currentLocation"), dict) else {}
+    curr_stn = _first_present(
+        data, ("currentStationCode", "currentStation", "lastStationCode", "stationCode")
+    ) or _first_present(loc, ("stationCode", "code"))
+    curr_stn_upper = str(curr_stn).strip().upper() if curr_stn else None
     lat = _to_float_or_none(
         _first_present(data, ("lat", "latitude"))
         or _first_present(loc, ("lat", "latitude"))
@@ -423,11 +474,17 @@ def fetch_train_live_position(
         _first_present(data, ("lng", "lon", "longitude"))
         or _first_present(loc, ("lng", "lon", "longitude"))
     )
+    if (lat is None or lng is None) and curr_stn_upper:
+        for s in _extract_stops(data):
+            if _stop_code(s) == curr_stn_upper and isinstance(s.get("station"), dict):
+                lat = lat if lat is not None else _to_float_or_none(s["station"].get("lat"))
+                lng = lng if lng is not None else _to_float_or_none(s["station"].get("lng"))
+                break
     if lat is None or lng is None:
         return None
 
     obs_raw = _first_present(
-        data, ("observedAt", "updatedAt", "lastUpdated", "isoTs", "timestamp")
+        data, ("lastUpdatedAt", "observedAt", "updatedAt", "lastUpdated", "isoTs", "timestamp")
     )
     observed_at = (
         _parse_time_to_utc(obs_raw, service_date=service_date)
@@ -435,6 +492,7 @@ def fetch_train_live_position(
     )
     speed = _to_float_or_none(
         _first_present(data, ("speedKmph", "speed_kmph", "currentSpeed", "speed"))
+        or _first_present(loc, ("speedKmh", "speedKmph", "speed"))
     )
     return {
         "provider": provider,
