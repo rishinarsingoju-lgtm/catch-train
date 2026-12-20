@@ -25,12 +25,24 @@ else:
     generate_scenario = _sim.generate_scenario
     summarize_sequence = _sim.summarize_sequence
 
+from shared.schemas.dynamodb import PK, SK  # noqa: E402
 from shared.schemas.events import EVENT_SOURCE  # noqa: E402
 
 AWS_REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
+TABLE_NAME = os.environ.get("TABLE_NAME", "catch-train")
 EVENT_BUS_NAME = os.environ.get("EVENT_BUS_NAME", "catch-train-bus")
 
+_dynamodb_resource: Any = None
 _events_client: Any = None
+
+
+def _get_table(table: Any = None) -> Any:
+    global _dynamodb_resource
+    if table is not None:
+        return table
+    if _dynamodb_resource is None:
+        _dynamodb_resource = boto3.resource("dynamodb", region_name=AWS_REGION)
+    return _dynamodb_resource.Table(TABLE_NAME)
 
 
 def _get_events_client(events_client: Any = None) -> Any:
@@ -40,6 +52,61 @@ def _get_events_client(events_client: Any = None) -> Any:
     if _events_client is None:
         _events_client = boto3.client("events", region_name=AWS_REGION)
     return _events_client
+
+
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _resolve_buffer_aware_target_delay(
+    *,
+    ddb_table: Any,
+    journey_id: str | None,
+    scenario: str,
+) -> float | None:
+    """Scale disruption delay from journey layover so wide-buffer trips enter CAUTION/CRITICAL."""
+    if not journey_id or scenario in {"NORMAL", "COMPLETE_BLACKOUT_AND_RECOVERY"}:
+        return None
+
+    try:
+        meta = ddb_table.get_item(Key={"pk": PK.journey(journey_id), "sk": SK.meta()}).get("Item") or {}
+        legs = list(meta.get("legs") or [])
+        if len(legs) < 2:
+            return None
+
+        arr1 = _parse_iso_dt(legs[0].get("scheduledArrival"))
+        dep2 = _parse_iso_dt(legs[1].get("scheduledDeparture"))
+        if arr1 is None or dep2 is None or dep2 <= arr1:
+            return None
+
+        risk_item = ddb_table.get_item(
+            Key={"pk": PK.journey(journey_id), "sk": SK.risk_latest()}
+        ).get("Item") or {}
+        transfer_min = float(risk_item.get("requiredTransferMinutes", 12.0))
+        scheduled_buffer_min = (dep2 - arr1).total_seconds() / 60.0
+        available_margin_min = max(0.0, scheduled_buffer_min - transfer_min)
+
+        if scenario == "CONGESTION":
+            return round(max(26.0, available_margin_min - 2.0), 2)
+        if scenario == "API_BLACKOUT_GPS_FALLBACK":
+            return round(max(22.0, available_margin_min + 1.0), 2)
+        if scenario == "DENSE_FOG":
+            return round(max(31.0, available_margin_min + 8.0), 2)
+        if scenario == "UNSCHEDULED_HALT":
+            return round(max(48.0, available_margin_min + 22.0), 2)
+    except Exception:
+        return None
+
+    return None
 
 
 def _json_response(status_code: int, body: dict[str, Any]) -> dict[str, Any]:
@@ -65,6 +132,7 @@ def lambda_handler(
     event: dict[str, Any],
     context: Any = None,
     *,
+    table: Any = None,
     events_client: Any = None,
     **_: Any,
 ) -> dict[str, Any]:
@@ -116,12 +184,24 @@ def lambda_handler(
             .isoformat()
             .replace("+00:00", "Z")
         )
+        journey_id = body.get("journeyId") or "jrn-sim-12723"
+        explicit_delay = body.get("targetDelayMinutes")
+        target_delay = (
+            float(explicit_delay)
+            if explicit_delay is not None
+            else _resolve_buffer_aware_target_delay(
+                ddb_table=_get_table(table),
+                journey_id=str(journey_id) if journey_id else None,
+                scenario=scenario,
+            )
+        )
         cfg = SimulationConfig(
             train_no=str(body.get("trainNo") or "12723"),
             service_date=service_date,
-            journey_id=body.get("journeyId") or "jrn-sim-12723",
+            journey_id=journey_id,
             start_time_utc=str(body.get("startTimeUtc") or default_start_iso),
             steps=steps,
+            target_delay_minutes=target_delay,
         )
         try:
             events = generate_scenario(scenario, cfg)  # type: ignore[arg-type]
@@ -193,6 +273,9 @@ def lambda_handler(
 if __name__ == "__main__":
     from unittest.mock import MagicMock
 
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {}
+
     mock_eb = MagicMock()
     mock_eb.put_events.return_value = {"FailedEntryCount": 0}
 
@@ -202,6 +285,7 @@ if __name__ == "__main__":
             "requestContext": {"http": {"method": "GET"}},
         },
         None,
+        table=mock_table,
         events_client=mock_eb,
     )
     assert h_resp["statusCode"] == 200
@@ -213,8 +297,39 @@ if __name__ == "__main__":
             "requestContext": {"http": {"method": "POST"}},
         },
         None,
+        table=mock_table,
         events_client=mock_eb,
     )
     assert s_resp["statusCode"] == 200
     assert mock_eb.put_events.called
-    print("SIMULATOR_HANDLER_SMOKE_TEST_OK")
+
+    # Buffer-aware check on 1185-minute layover journey (like 12951 -> 12415)
+    wide_table = MagicMock()
+    wide_table.get_item.side_effect = lambda Key: (
+        {
+            "Item": {
+                "pk": "JOURNEY#jrn-wide",
+                "sk": "META",
+                "legs": [
+                    {"scheduledArrival": "2026-12-20T21:45:00Z"},
+                    {"scheduledDeparture": "2026-12-21T17:30:00Z"},
+                ],
+            }
+        }
+        if Key["sk"] == "META"
+        else {"Item": {"requiredTransferMinutes": 12}}
+    )
+    wide_resp = lambda_handler(
+        {
+            "rawPath": "/api/v1/simulator/run",
+            "body": json.dumps({"scenario": "DENSE_FOG", "journeyId": "jrn-wide", "steps": 6}),
+            "requestContext": {"http": {"method": "POST"}},
+        },
+        None,
+        table=wide_table,
+        events_client=mock_eb,
+    )
+    wide_body = json.loads(wide_resp["body"])
+    last_delay = wide_body["events"][-1]["detail"]["delayMinutes"]
+    assert last_delay >= 1175.0, last_delay
+    print(f"SIMULATOR_HANDLER_SMOKE_TEST_OK | wide_buffer_peak_delay={last_delay}")

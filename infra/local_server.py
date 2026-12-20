@@ -307,9 +307,7 @@ class LocalCatchTrainRuntime:
             "realtime-push": _load_slice_module("realtime-push"),
             "station-assist": _load_slice_module("station-assist"),
             "journey-circle": _load_slice_module("journey-circle"),
-            "disruption-simulator": _load_slice_module(
-                "disruption-simulator", module_name="simulator"
-            ),
+            "disruption-simulator": _load_slice_module("disruption-simulator"),
         }
 
     def put_events(self, *, Entries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -551,45 +549,18 @@ class LocalCatchTrainRuntime:
 
     def _handle_simulator_run(self, body_text: str) -> tuple[int, dict[str, Any]]:
         sim_mod = self.slices["disruption-simulator"]
-        body = json.loads(body_text) if body_text else {}
-        raw_scenario = str(body.get("scenario") or "DENSE_FOG").upper()
-        scenario_aliases = {
-            "API_BLACKOUT": "API_BLACKOUT_GPS_FALLBACK",
-            "RECOVERY": "COMPLETE_BLACKOUT_AND_RECOVERY",
-        }
-        scenario = scenario_aliases.get(raw_scenario, raw_scenario)
-        steps = int(body.get("steps", 6))
-        dispatch = bool(body.get("dispatch", True))
-
-        cfg = sim_mod.SimulationConfig(
-            train_no=str(body.get("trainNo") or "12723"),
-            service_date=str(body.get("serviceDate") or "2026-12-18"),
-            journey_id=body.get("journeyId", "jrn-sim-12723"),
-            steps=steps,
+        resp = sim_mod.lambda_handler(
+            {
+                "version": "2.0",
+                "rawPath": "/api/v1/simulator/run",
+                "body": body_text or "{}",
+                "requestContext": {"http": {"method": "POST", "path": "/api/v1/simulator/run"}},
+            },
+            None,
+            table=self.table,
+            events_client=self.events_client,
         )
-        try:
-            events = sim_mod.generate_scenario(scenario, cfg)
-        except ValueError as exc:
-            return 400, {"error": {"code": "INVALID_SCENARIO", "message": str(exc)}}
-
-        if dispatch and events:
-            entries = [
-                {
-                    "EventBusName": "catch-train-bus",
-                    "Source": "catch-train",
-                    "DetailType": evt["detailType"],
-                    "Detail": json.dumps(evt),
-                }
-                for evt in events
-            ]
-            self.put_events(Entries=entries)
-
-        return 200, {
-            "scenario": scenario,
-            "dispatched": dispatch,
-            "summary": sim_mod.summarize_sequence(events),
-            "events": events,
-        }
+        return int(resp.get("statusCode", 200)), json.loads(resp.get("body") or "{}")
 
 
 def make_http_handler(runtime: LocalCatchTrainRuntime) -> type[BaseHTTPRequestHandler]:

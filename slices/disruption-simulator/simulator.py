@@ -66,6 +66,7 @@ class SimulationConfig:
     end_lat: float = 17.4344
     end_lng: float = 78.5013
     steps: int = 24
+    target_delay_minutes: float | None = None
 
 
 def _parse_utc(value: str | datetime) -> datetime:
@@ -209,6 +210,11 @@ def _simulate_dense_fog(cfg: SimulationConfig) -> list[dict[str, Any]]:
     corr_id = f"sim-dense-fog-{cfg.train_no}-{cfg.service_date}"
     prev_delay = 4.0
     prev_fog = "NONE"
+    peak_delay = (
+        max(31.0, float(cfg.target_delay_minutes))
+        if cfg.target_delay_minutes is not None
+        else 31.0
+    )
 
     for i in range(cfg.steps):
         ts = start_dt + timedelta(seconds=i * cfg.interval_seconds)
@@ -218,8 +224,8 @@ def _simulate_dense_fog(cfg: SimulationConfig) -> list[dict[str, Any]]:
         visibility = _lerp(1400.0, 90.0, min(1.0, frac * 1.15))
         # Speed decays deterministically from 78 km/h -> 22 km/h
         speed = _lerp(78.0, 22.0, frac)
-        # Delay accumulates from 4m -> 31m
-        delay = 4.0 + (27.0 * (frac ** 1.25))
+        # Delay accumulates from 4m -> peak_delay
+        delay = 4.0 + ((peak_delay - 4.0) * (frac ** 1.25))
         _, fog_sev, fog_score = _fog_from_visibility(visibility)
 
         if fog_sev != prev_fog:
@@ -281,6 +287,11 @@ def _simulate_congestion(cfg: SimulationConfig) -> list[dict[str, Any]]:
     corr_id = f"sim-congestion-{cfg.train_no}-{cfg.service_date}"
     prev_delay = 6.0
     prev_congestion = "CLEAR"
+    peak_delay = (
+        max(26.0, float(cfg.target_delay_minutes))
+        if cfg.target_delay_minutes is not None
+        else 26.0
+    )
 
     for i in range(cfg.steps):
         ts = start_dt + timedelta(seconds=i * cfg.interval_seconds)
@@ -299,7 +310,7 @@ def _simulate_congestion(cfg: SimulationConfig) -> list[dict[str, Any]]:
             cong_level = "BLOCKED"
             speed = _lerp(18.0, 6.0, (frac - 0.85) / 0.15)
 
-        delay = 6.0 + 20.0 * frac
+        delay = 6.0 + (peak_delay - 6.0) * frac
 
         if cong_level != prev_congestion:
             events.append(
@@ -365,6 +376,7 @@ def _simulate_unscheduled_halt(cfg: SimulationConfig) -> list[dict[str, Any]]:
 
     for i in range(cfg.steps):
         ts = start_dt + timedelta(seconds=i * cfg.interval_seconds)
+        frac = i / max(1, cfg.steps - 1)
         if i < 5:
             # Approaching halt point
             sub = i / 5.0
@@ -372,14 +384,22 @@ def _simulate_unscheduled_halt(cfg: SimulationConfig) -> list[dict[str, Any]]:
             lat = _lerp(cfg.start_lat, halt_lat, 0.85 + 0.15 * sub)
             lng = _lerp(cfg.start_lng, halt_lng, 0.85 + 0.15 * sub)
             op_status = "DELAYED"
-            delay = 5.0 + sub * 2.0
+            delay = (
+                5.0 + (max(18.0, float(cfg.target_delay_minutes)) - 5.0) * frac
+                if cfg.target_delay_minutes is not None
+                else 5.0 + sub * 2.0
+            )
         else:
             # Stationary outside station geofence
             speed = 0.0
             lat = halt_lat
             lng = halt_lng
             op_status = "HELD"
-            delay = 7.0 + (i - 5) * 0.8
+            delay = (
+                5.0 + (max(18.0, float(cfg.target_delay_minutes)) - 5.0) * frac
+                if cfg.target_delay_minutes is not None
+                else 7.0 + (i - 5) * 0.8
+            )
 
         events.append(
             _make_envelope(
@@ -423,7 +443,12 @@ def _simulate_api_blackout_gps_fallback(cfg: SimulationConfig) -> list[dict[str,
         ts = start_dt + timedelta(seconds=i * cfg.interval_seconds)
         frac = i / max(1, cfg.steps - 1)
         speed = _lerp(66.0, 52.0, frac)
-        delay = 8.0 + frac * 6.0
+        peak_delay = (
+            max(14.0, float(cfg.target_delay_minutes))
+            if cfg.target_delay_minutes is not None
+            else 14.0
+        )
+        delay = 8.0 + frac * (peak_delay - 8.0)
 
         rail_feed_online = i < 6
         if rail_feed_online:
