@@ -397,6 +397,22 @@ def _ensure_lambda_permission(
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "ResourceConflictException":
             raise
+        # Refresh statement so stale SourceArn values never persist silently
+        try:
+            lambda_client.remove_permission(
+                FunctionName=function_name,
+                StatementId=statement_id,
+            )
+            lambda_client.add_permission(
+                FunctionName=function_name,
+                StatementId=statement_id,
+                Action="lambda:InvokeFunction",
+                Principal=principal,
+                SourceArn=source_arn,
+            )
+        except ClientError as retry_exc:
+            if retry_exc.response["Error"]["Code"] != "ResourceConflictException":
+                raise
 
 
 def wire_eventbridge_rules(

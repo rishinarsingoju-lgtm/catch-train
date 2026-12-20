@@ -100,13 +100,15 @@ def lambda_handler(
         steps = int(body.get("steps", 8))
         dispatch = bool(body.get("dispatch", True))
 
+        service_date = str(
+            body.get("serviceDate")
+            or datetime.now(timezone.utc).date().isoformat()
+        )
         cfg = SimulationConfig(
             train_no=str(body.get("trainNo") or "12723"),
-            service_date=str(
-                body.get("serviceDate")
-                or datetime.now(timezone.utc).date().isoformat()
-            ),
+            service_date=service_date,
             journey_id=body.get("journeyId") or "jrn-sim-12723",
+            start_time_utc=f"{service_date}T06:00:00Z",
             steps=steps,
         )
         try:
@@ -115,6 +117,9 @@ def lambda_handler(
             return _json_response(
                 400, {"error": {"code": "INVALID_SCENARIO", "message": str(exc)}}
             )
+
+        put_events_results: list[dict[str, Any]] = []
+        failed_entry_count = 0
 
         if dispatch and events:
             eb = _get_events_client(events_client)
@@ -129,13 +134,33 @@ def lambda_handler(
             ]
             # EventBridge PutEvents allows max 10 entries per batch
             for i in range(0, len(entries), 10):
-                eb.put_events(Entries=entries[i : i + 10])
+                batch = entries[i : i + 10]
+                resp = eb.put_events(Entries=batch)
+                print(
+                    "PUT_EVENTS_RESULT:",
+                    json.dumps(
+                        {
+                            "eventBusName": EVENT_BUS_NAME,
+                            "source": EVENT_SOURCE,
+                            "batchSize": len(batch),
+                            "response": resp,
+                        },
+                        default=str,
+                    ),
+                )
+                failed_entry_count += int(resp.get("FailedEntryCount", 0))
+                put_events_results.append(resp)
 
+        dispatched_ok = bool(dispatch and events and failed_entry_count == 0)
         return _json_response(
             200,
             {
                 "scenario": scenario,
-                "dispatched": dispatch,
+                "dispatched": dispatched_ok,
+                "eventBusName": EVENT_BUS_NAME,
+                "eventSource": EVENT_SOURCE,
+                "failedEntryCount": failed_entry_count,
+                "putEventsResults": put_events_results,
                 "requestId": str(uuid.uuid4()),
                 "summary": summarize_sequence(events),
                 "events": events,
