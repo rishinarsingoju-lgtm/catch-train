@@ -84,6 +84,8 @@ export interface JourneyRisk {
   freshnessTier?: FreshnessTier;
   showAsLive?: boolean;
   telemetrySource?: string;
+  hasLiveTelemetry?: boolean;
+  transferWalkSource?: string;
   isSimulated?: boolean;
   correlationId?: string;
   projectedArrivalA1?: string;

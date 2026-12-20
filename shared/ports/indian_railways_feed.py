@@ -58,6 +58,8 @@ class LiveLegScheduleAndStatus:
     longitude: float | None
     current_station_code: str | None
     observed_at: str  # ISO 8601 UTC
+    is_live_tracking: bool = True
+    train_status: str | None = None
 
 
 def detect_provider(base_url: str) -> Literal["RAILCORE", "RAILRADAR"]:
@@ -411,6 +413,15 @@ def fetch_leg_schedule_and_live(
     )
 
     train_name = _first_present(merged, ("trainName", "train_name", "name"))
+    train_status_raw = _first_present(merged, ("status",))
+    train_status = str(train_status_raw).strip().lower() if train_status_raw else None
+    tracking_mode = str(merged.get("trackingMode") or "").strip().lower()
+    is_live_flag = bool(merged.get("isLive", True))
+    is_live_tracking = (
+        is_live_flag
+        and tracking_mode != "none"
+        and train_status != "not-started"
+    )
 
     return LiveLegScheduleAndStatus(
         provider=provider,
@@ -428,6 +439,8 @@ def fetch_leg_schedule_and_live(
         longitude=lng,
         current_station_code=curr_stn_upper,
         observed_at=observed_at,
+        is_live_tracking=is_live_tracking,
+        train_status=train_status,
     )
 
 

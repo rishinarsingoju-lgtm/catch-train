@@ -510,12 +510,15 @@ def _handle_create_journey(
             "departureTime": journey.departure_time,
             "arrivalTime": journey.arrival_time,
             "passengerCount": journey.passenger_count,
+            "source": "SCHEDULE_ONLY",
             "legs": [leg.to_dict() for leg in journey.legs],
             "preferences": journey.preferences.to_dict(),
         },
     )
 
     for snap in live_snapshots:
+        if not getattr(snap, "is_live_tracking", True):
+            continue
         telemetry_detail: dict[str, Any] = {
             "trainNo": snap.train_no,
             "serviceDate": snap.service_date,

@@ -166,20 +166,26 @@ class InMemoryDynamoTable:
             existing = self._items.get(key)
             if existing is not None and cond:
                 if "evaluatedAtEpochMs" in cond and ":ev_ms" in expr_vals:
+                    prev_src = str(existing.get("telemetrySource") or "UNKNOWN").upper()
+                    allow_override_sched = (
+                        "telemetrySource = :sched" in cond
+                        and prev_src in {"SCHEDULE_ONLY", "UNKNOWN"}
+                    )
                     prev_ms = existing.get("evaluatedAtEpochMs")
                     new_ms = int(expr_vals[":ev_ms"])
-                    if prev_ms is not None and int(prev_ms) > new_ms:
-                        raise ConditionalCheckFailedException(
-                            f"ConditionalCheckFailedException: stale evaluatedAtEpochMs {new_ms} < {prev_ms}"
-                        )
-                    if (
-                        prev_ms is not None
-                        and int(prev_ms) == new_ms
-                        and "sourceDetailType <> :ti" not in cond
-                    ):
-                        raise ConditionalCheckFailedException(
-                            "ConditionalCheckFailedException: same-second lower-precedence event"
-                        )
+                    if not allow_override_sched:
+                        if prev_ms is not None and int(prev_ms) > new_ms:
+                            raise ConditionalCheckFailedException(
+                                f"ConditionalCheckFailedException: stale evaluatedAtEpochMs {new_ms} < {prev_ms}"
+                            )
+                        if (
+                            prev_ms is not None
+                            and int(prev_ms) == new_ms
+                            and "sourceDetailType <> :ti" not in cond
+                        ):
+                            raise ConditionalCheckFailedException(
+                                "ConditionalCheckFailedException: same-second lower-precedence event"
+                            )
                 elif "attribute_not_exists" in cond:
                     raise ConditionalCheckFailedException(
                         f"ConditionalCheckFailedException: item {key} already exists"

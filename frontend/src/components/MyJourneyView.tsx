@@ -166,32 +166,45 @@ function getFreshnessVisuals(risk: JourneyRisk | null): {
     };
   }
 
-  const sourceTag =
-    risk.telemetrySource && risk.telemetrySource !== 'UNKNOWN'
-      ? risk.telemetrySource
-      : 'FEED';
+  const rawSource = (risk.telemetrySource || '').toUpperCase();
+  const hasRealSource =
+    risk.hasLiveTelemetry !== false &&
+    Boolean(rawSource) &&
+    rawSource !== 'UNKNOWN' &&
+    rawSource !== 'SCHEDULE_ONLY';
+
+  if (!hasRealSource) {
+    return {
+      text: 'SCHEDULED · NO LIVE PING',
+      cls: 'ct-pill-warning',
+      dotColor: '#9A5B13',
+      modeLabel: 'SCHEDULE BASELINE ONLY',
+    };
+  }
+
+  const sourceTag = rawSource;
 
   switch (tier) {
     case 'BLACKOUT':
       return {
-        text: 'BLACKOUT · >15M',
+        text: `${sourceTag} · BLACKOUT (>15M)`,
         cls: 'ct-pill-error',
         dotColor: '#B53636',
-        modeLabel: 'LAST KNOWN SNAPSHOT',
+        modeLabel: `${sourceTag} BLACKOUT`,
       };
     case 'SLIGHTLY_STALE':
       return {
-        text: 'SLIGHTLY STALE · 2–5M',
+        text: `SLIGHTLY STALE · ${sourceTag}`,
         cls: 'ct-pill-warning',
         dotColor: '#9A5B13',
-        modeLabel: `RECENT ${sourceTag}`,
+        modeLabel: `RECENT · ${sourceTag}`,
       };
     case 'ESTIMATED':
       return {
-        text: 'ESTIMATED · 5–15M',
+        text: `ESTIMATED · ${sourceTag}`,
         cls: 'ct-pill-warning',
         dotColor: '#9A5B13',
-        modeLabel: `ESTIMATED ${sourceTag}`,
+        modeLabel: `ESTIMATED · ${sourceTag}`,
       };
     case 'FRESH':
     default:
@@ -199,7 +212,7 @@ function getFreshnessVisuals(risk: JourneyRisk | null): {
         text: `LIVE · ${sourceTag}`,
         cls: 'ct-pill-success',
         dotColor: '#236B4E',
-        modeLabel: `LIVE ${sourceTag}`,
+        modeLabel: `LIVE · ${sourceTag}`,
       };
   }
 }
@@ -282,7 +295,9 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
 
   const walkText =
     risk && risk.requiredTransferMinutes !== undefined
-      ? `${risk.requiredTransferMinutes.toFixed(0)} min`
+      ? `${risk.requiredTransferMinutes.toFixed(0)} min${
+          risk.transferWalkSource === 'DEFAULT_FALLBACK' ? ' (default)' : ''
+        }`
       : '—';
 
   const bufferVal = risk?.projectedBufferMinutes;

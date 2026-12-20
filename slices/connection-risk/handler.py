@@ -312,13 +312,13 @@ def _resolve_transfer_minutes(
     station_code: str,
     from_platform: str | None,
     to_platform: str | None,
-) -> float:
+) -> tuple[float, str]:
     resp = ddb_table.get_item(
         Key={"pk": PK.station(station_code), "sk": SK.layout()}
     )
     layout = resp.get("Item")
     if not layout:
-        return DEFAULT_TRANSFER_MINUTES
+        return DEFAULT_TRANSFER_MINUTES, "DEFAULT_FALLBACK"
 
     if from_platform and to_platform:
         for edge in layout.get("transferMatrix") or []:
@@ -326,9 +326,9 @@ def _resolve_transfer_minutes(
                 edge.get("fromPlatform") == from_platform
                 and edge.get("toPlatform") == to_platform
             ):
-                return float(edge.get("walkMinutes", DEFAULT_TRANSFER_MINUTES))
+                return float(edge.get("walkMinutes", DEFAULT_TRANSFER_MINUTES)), "STATION_LAYOUT"
 
-    return float(layout.get("defaultTransferMinutes", DEFAULT_TRANSFER_MINUTES))
+    return float(layout.get("defaultTransferMinutes", DEFAULT_TRANSFER_MINUTES)), "STATION_LAYOUT"
 
 
 def _put_risk_item_if_newer(
@@ -337,6 +337,7 @@ def _put_risk_item_if_newer(
     risk_item: dict[str, Any],
     event_epoch_ms: int,
     has_explicit_delay: bool,
+    is_real_telemetry: bool,
 ) -> bool:
     """Atomically write RISK#LATEST only if no newer evaluation already exists."""
     item = _to_dynamodb_decimal(risk_item)
@@ -349,6 +350,10 @@ def _put_risk_item_if_newer(
         ":ev_ms": event_epoch_ms,
         ":ev_iso": str(risk_item["evaluatedAt"]),
     }
+    if is_real_telemetry:
+        cond += " OR telemetrySource = :sched OR telemetrySource = :unk"
+        expr_vals[":sched"] = "SCHEDULE_ONLY"
+        expr_vals[":unk"] = "UNKNOWN"
     if has_explicit_delay:
         cond += " OR (evaluatedAtEpochMs = :ev_ms AND sourceDetailType <> :ti)"
         expr_vals[":ti"] = "TelemetryIngested"
@@ -386,6 +391,8 @@ def _build_latest_risk_item(
     correlation_id: str,
     source_detail_type: str,
     telemetry_source: str,
+    has_live_telemetry: bool,
+    transfer_walk_source: str,
     is_simulated: bool,
     evaluated_at_epoch_ms: int,
     now_iso: str,
@@ -412,6 +419,8 @@ def _build_latest_risk_item(
         "evaluatedAtEpochMs": evaluated_at_epoch_ms,
         "sourceDetailType": source_detail_type,
         "telemetrySource": telemetry_source,
+        "hasLiveTelemetry": has_live_telemetry,
+        "transferWalkSource": transfer_walk_source,
         "isSimulated": is_simulated,
         "overallRiskLevel": result.risk_level,
         "survivalProbability": result.survival_probability,
@@ -425,7 +434,7 @@ def _build_latest_risk_item(
         "inboundDelayMinutes": round(inbound_delay_minutes, 2),
         "fogSeverity": fog_severity,
         "freshnessTier": result.freshness_tier,
-        "showAsLive": result.show_as_live,
+        "showAsLive": result.show_as_live if has_live_telemetry else False,
         "projectedArrivalA1": result.projected_arrival_a1,
         "projectedDepartureD2": result.projected_departure_d2,
         "p10BufferMinutes": result.p10_buffer_minutes,
@@ -486,36 +495,61 @@ def _evaluate_journey(
     observed_at = detail.get("lastObservedAt") or detail.get("isoTs") or occurred_at
     raw_delay = detail.get("delayMinutes", detail.get("averageDelayMinutes"))
 
+    is_schedule_baseline = detail_type == "JourneyCreated"
+    telemetry_source = (
+        "SCHEDULE_ONLY"
+        if is_schedule_baseline
+        else str(detail.get("source") or prev_risk.get("telemetrySource") or "UNKNOWN").upper()
+    )
+    has_live_telemetry = not is_schedule_baseline and telemetry_source not in {"SCHEDULE_ONLY", "UNKNOWN"}
+    is_real_telemetry = not is_schedule_baseline and telemetry_source not in {"SCHEDULE_ONLY", "UNKNOWN"}
+
     event_dt = parse_utc_datetime(occurred_at)
     event_epoch_ms = int(event_dt.timestamp() * 1000)
+    prev_source = str(prev_risk.get("telemetrySource") or "UNKNOWN").upper()
     prev_eval_raw = prev_risk.get("evaluatedAt")
     if prev_eval_raw:
         try:
             prev_eval_dt = parse_utc_datetime(str(prev_eval_raw))
-            if event_dt < prev_eval_dt:
-                return None
-            if (
-                event_dt == prev_eval_dt
-                and raw_delay is None
-                and prev_risk.get("inboundDelayMinutes") is not None
-            ):
-                return None
+            if is_schedule_baseline:
+                # Never let JourneyCreated overwrite real telemetry
+                if prev_source not in {"SCHEDULE_ONLY", "UNKNOWN"}:
+                    return None
+            elif prev_source not in {"SCHEDULE_ONLY", "UNKNOWN"}:
+                if event_dt < prev_eval_dt:
+                    return None
+                if (
+                    event_dt == prev_eval_dt
+                    and raw_delay is None
+                    and prev_risk.get("inboundDelayMinutes") is not None
+                ):
+                    return None
         except ValueError:
             pass
 
     prefs = journey.get("preferences") or {}
     mobility_assistance = bool(prefs.get("mobilityAssistance", False))
-    required_transfer = _resolve_transfer_minutes(
+    required_transfer, transfer_walk_source = _resolve_transfer_minutes(
         ddb_table,
         conn_station,
         leg1.get("platform"),
         leg2.get("platform"),
     )
 
-    inbound_delay = float(
-        raw_delay if raw_delay is not None else prev_risk.get("inboundDelayMinutes", 0.0)
+    is_outbound_leg_event = bool(
+        trigger_train_no
+        and trigger_train_no != str(leg1.get("trainNo") or "")
+        and trigger_train_no == str(leg2.get("trainNo") or "")
     )
-    telemetry_source = str(detail.get("source") or prev_risk.get("telemetrySource") or "UNKNOWN").upper()
+    if is_outbound_leg_event:
+        inbound_delay = float(prev_risk.get("inboundDelayMinutes", 0.0))
+        outbound_delay = float(raw_delay if raw_delay is not None else detail.get("outboundDelayMinutes", 0.0))
+    else:
+        inbound_delay = float(
+            raw_delay if raw_delay is not None else prev_risk.get("inboundDelayMinutes", 0.0)
+        )
+        outbound_delay = float(detail.get("outboundDelayMinutes", 0.0))
+
     is_simulated = bool(
         detail.get("is_simulated")
         or detail.get("isSimulated")
@@ -546,7 +580,7 @@ def _evaluate_journey(
         scheduled_departure_d2=str(leg2["scheduledDeparture"]),
         required_transfer_minutes=required_transfer,
         inbound_delay_minutes=inbound_delay,
-        outbound_delay_minutes=float(detail.get("outboundDelayMinutes", 0.0)),
+        outbound_delay_minutes=outbound_delay,
         remaining_distance_km=float(remaining_dist_km) if remaining_dist_km is not None else None,
         ema_speed_kmph=float(ema_speed) if ema_speed is not None else None,
         observed_at=observed_at,
@@ -573,6 +607,8 @@ def _evaluate_journey(
         correlation_id=correlation_id,
         source_detail_type=detail_type,
         telemetry_source=telemetry_source,
+        has_live_telemetry=has_live_telemetry,
+        transfer_walk_source=transfer_walk_source,
         is_simulated=is_simulated,
         evaluated_at_epoch_ms=event_epoch_ms,
         now_iso=now_iso,
@@ -584,6 +620,7 @@ def _evaluate_journey(
         risk_item=risk_item,
         event_epoch_ms=event_epoch_ms,
         has_explicit_delay=raw_delay is not None,
+        is_real_telemetry=is_real_telemetry,
     )
     if not written:
         return None
@@ -604,8 +641,10 @@ def _evaluate_journey(
         "inboundDelayMinutes": round(inbound_delay, 2),
         "fogSeverity": fog_severity,
         "freshnessTier": result.freshness_tier,
-        "showAsLive": result.show_as_live,
+        "showAsLive": result.show_as_live if has_live_telemetry else False,
         "telemetrySource": telemetry_source,
+        "hasLiveTelemetry": has_live_telemetry,
+        "transferWalkSource": transfer_walk_source,
         "isSimulated": is_simulated,
         "factors": risk_item["factors"],
         "recommendation": result.policy.recommendation,
