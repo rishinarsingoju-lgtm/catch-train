@@ -21,7 +21,7 @@ import json
 import os
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -43,6 +43,7 @@ if __package__:
         build_and_validate_journey,
         complete_journey,
         format_utc,
+        parse_utc,
         transition_journey_status,
         validate_preferences,
     )
@@ -57,6 +58,7 @@ else:
     build_and_validate_journey = _domain.build_and_validate_journey
     complete_journey = _domain.complete_journey
     format_utc = _domain.format_utc
+    parse_utc = _domain.parse_utc
     transition_journey_status = _domain.transition_journey_status
     validate_preferences = _domain.validate_preferences
 
@@ -352,6 +354,9 @@ def _strip_dynamo_keys(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
 def _resolve_missing_leg_schedules(
     raw_legs: list[Any],
     *,
@@ -378,12 +383,35 @@ def _resolve_missing_leg_schedules(
                     f"Leg {idx} requires trainNo, serviceDate, fromStationCode, and toStationCode."
                 )
 
+            # For connecting legs (leg 2+), derive initial lookup date from previous leg's IST arrival date
+            lookup_date_str = service_date
+            prev_arr_dt: datetime | None = None
+            if idx > 1 and resolved_legs and resolved_legs[-1].get("scheduledArrival"):
+                prev_arr_dt = parse_utc(str(resolved_legs[-1]["scheduledArrival"]))
+                lookup_date_str = prev_arr_dt.astimezone(IST_TZ).date().isoformat()
+                leg_copy["serviceDate"] = lookup_date_str
+
             snap = fetcher(
                 train_no=train_no,
-                service_date=service_date,
+                service_date=lookup_date_str,
                 from_station_code=from_stn,
                 to_station_code=to_stn,
             )
+
+            # Overnight connection retry: if leg 2 departure <= leg 1 arrival, retry with +1 day
+            if prev_arr_dt is not None and parse_utc(snap.scheduled_departure) <= prev_arr_dt:
+                next_day_str = (
+                    datetime.fromisoformat(f"{lookup_date_str}T00:00:00").date()
+                    + timedelta(days=1)
+                ).isoformat()
+                snap = fetcher(
+                    train_no=train_no,
+                    service_date=next_day_str,
+                    from_station_code=from_stn,
+                    to_station_code=to_stn,
+                )
+                leg_copy["serviceDate"] = next_day_str
+
             leg_copy["scheduledDeparture"] = snap.scheduled_departure
             leg_copy["scheduledArrival"] = snap.scheduled_arrival
             if snap.train_name and not leg_copy.get("trainName"):
@@ -1189,7 +1217,92 @@ if __name__ == "__main__":
     live_pub = [c.kwargs["Entries"][0]["DetailType"] for c in mock_live_events.put_events.call_args_list]
     assert live_pub == ["JourneyCreated", "TelemetryIngested"], live_pub
 
+    # 9. Overnight connecting leg 2 (+1 day retry): leg 1 arrives 23:30 IST (18:00Z) on 2026-12-21,
+    #    leg 2 on 2026-12-21 departed at 16:00Z (<= leg 1 arr) -> retries 2026-12-22 -> succeeds
+    mock_overnight_events = MagicMock()
+    mock_overnight_events.put_events.return_value = {"FailedEntryCount": 0, "Entries": [{"EventId": "eb-3"}]}
+    seen_calls: list[tuple[str, str]] = []
+
+    def _overnight_fetcher(**kw: Any) -> LiveLegScheduleAndStatus:
+        seen_calls.append((kw["train_no"], kw["service_date"]))
+        if kw["train_no"] == "12951":
+            return LiveLegScheduleAndStatus(
+                provider="RAILCORE",
+                train_no="12951",
+                train_name="Tejas Rajdhani",
+                service_date=kw["service_date"],
+                from_station_code="MMCT",
+                to_station_code="KOTA",
+                scheduled_departure="2026-12-21T11:30:00Z",
+                scheduled_arrival="2026-12-21T18:00:00Z",  # 23:30 IST on 2026-12-21
+                platform="2",
+                delay_minutes=5.0,
+                speed_kmph=90.0,
+                latitude=25.22,
+                longitude=75.87,
+                current_station_code="KOTA",
+                observed_at="2026-12-21T17:40:00Z",
+            )
+        # 12415 departs 16:00Z on given service_date
+        sd = kw["service_date"]
+        return LiveLegScheduleAndStatus(
+            provider="RAILCORE",
+            train_no="12415",
+            train_name="Intercity Exp",
+            service_date=sd,
+            from_station_code="KOTA",
+            to_station_code="NDLS",
+            scheduled_departure=f"{sd}T16:00:00Z",
+            scheduled_arrival=f"{sd}T22:00:00Z",
+            platform="4",
+            delay_minutes=0.0,
+            speed_kmph=80.0,
+            latitude=25.22,
+            longitude=75.87,
+            current_station_code="KOTA",
+            observed_at="2026-12-21T17:40:00Z",
+        )
+
+    overnight_res = lambda_handler(
+        {
+            "rawPath": "/api/v1/journeys",
+            "headers": {"X-Session-Id": "sess-owner"},
+            "body": json.dumps(
+                {
+                    "journeyId": "jrn-overnight-1",
+                    "legs": [
+                        {
+                            "trainNo": "12951",
+                            "serviceDate": "2026-12-21",
+                            "fromStationCode": "MMCT",
+                            "toStationCode": "KOTA",
+                        },
+                        {
+                            "trainNo": "12415",
+                            "serviceDate": "2026-12-21",
+                            "fromStationCode": "KOTA",
+                            "toStationCode": "NDLS",
+                        },
+                    ],
+                }
+            ),
+            "requestContext": {"http": {"method": "POST"}},
+        },
+        None,
+        table=mock_table,
+        events_client=mock_overnight_events,
+        train_feed_fetcher=_overnight_fetcher,
+    )
+    assert overnight_res["statusCode"] == 201, overnight_res
+    assert seen_calls == [
+        ("12951", "2026-12-21"),
+        ("12415", "2026-12-21"),
+        ("12415", "2026-12-22"),
+    ], seen_calls
+    overnight_body = json.loads(overnight_res["body"])
+    assert overnight_body["journey"]["legs"][1]["serviceDate"] == "2026-12-22"
+
     print(
         f"JOURNEY_HANDLER_SMOKE_TEST_OK | status_flow=ACTIVE->{eb_risk['journeyStatus']}->"
-        f"{eb_book['journeyStatus']}->{comp_body['journey']['status']} | published={published} | live_pub={live_pub}"
+        f"{eb_book['journeyStatus']}->{comp_body['journey']['status']} | published={published} | live_pub={live_pub} | overnight={seen_calls}"
     )
