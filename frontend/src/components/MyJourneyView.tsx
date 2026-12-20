@@ -1,8 +1,70 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { formatUtcHhMm, haversineKm } from '../data/stationsGeo';
 import type { Translations } from '../i18n';
 import type { AlertItem, FreshnessTier, Journey, JourneyRisk } from '../types';
 import { CorridorLeafletMap } from './CorridorLeafletMap';
+
+function buildBellCurvePaths(risk: JourneyRisk): {
+  curveD: string;
+  surviveAreaD: string;
+  missAreaD: string;
+  meanX: number;
+  meanY: number;
+  cutoffX: number;
+} {
+  const minX = 24;
+  const maxX = 396;
+  const baseY = 70;
+  const peakH = 52;
+  const cutoffX = 270;
+  const sigmaX = 36;
+  const bufferMin = Number.isFinite(risk.projectedBufferMinutes)
+    ? risk.projectedBufferMinutes
+    : 0;
+  const meanX = Math.max(76, Math.min(346, cutoffX - bufferMin * 2.2));
+
+  const pdfY = (x: number): number => {
+    const z = (x - meanX) / sigmaX;
+    return baseY - peakH * Math.exp(-0.5 * z * z);
+  };
+
+  const fullPts: [number, number][] = [];
+  const steps = 48;
+  for (let i = 0; i <= steps; i += 1) {
+    const x = minX + ((maxX - minX) * i) / steps;
+    fullPts.push([Number(x.toFixed(1)), Number(pdfY(x).toFixed(1))]);
+  }
+
+  const curveD = fullPts
+    .map(([x, y], idx) => `${idx === 0 ? 'M' : 'L'} ${x} ${y}`)
+    .join(' ');
+
+  const cutoffY = Number(pdfY(cutoffX).toFixed(1));
+  const leftPts = fullPts.filter(([x]) => x < cutoffX);
+  const surviveAreaD = [
+    `M ${minX} ${baseY}`,
+    ...leftPts.map(([x, y]) => `L ${x} ${y}`),
+    `L ${cutoffX} ${cutoffY}`,
+    `L ${cutoffX} ${baseY} Z`,
+  ].join(' ');
+
+  const rightPts = fullPts.filter(([x]) => x > cutoffX);
+  const missAreaD = [
+    `M ${cutoffX} ${baseY}`,
+    `L ${cutoffX} ${cutoffY}`,
+    ...rightPts.map(([x, y]) => `L ${x} ${y}`),
+    `L ${maxX} ${baseY} Z`,
+  ].join(' ');
+
+  return {
+    curveD,
+    surviveAreaD,
+    missAreaD,
+    meanX: Number(meanX.toFixed(1)),
+    meanY: Number(pdfY(meanX).toFixed(1)),
+    cutoffX,
+  };
+}
 
 interface MyJourneyViewProps {
   t: Translations;
@@ -134,6 +196,8 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
   onOpenShare,
   onOpenOfflineCard,
 }) => {
+  const bellCurve = useMemo(() => (risk ? buildBellCurvePaths(risk) : null), [risk]);
+
   if (!journey) {
     return (
       <div className="ct-stack-lg">
@@ -335,23 +399,84 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
             <span className={`ct-pill ${vis.badgeCls}`}>{vis.label}</span>
           </div>
 
-          <div className="ct-spark-box">
-            <div className="ct-card-head">
-              <span className="ct-label-md ct-muted">{t.journey.connectionMargin}</span>
-              <span className="ct-mono-sm">
-                {risk?.recommendation ?? 'AWAITING TELEMETRY'}
-              </span>
+          {risk && bellCurve ? (
+            <div className="ct-surface-box ct-stack-xs">
+              <div className="ct-card-head">
+                <span className="ct-label-md ct-muted">
+                  P(A1 + Tmin &le; D2)
+                </span>
+                <span className="ct-mono-sm">{risk.recommendation}</span>
+              </div>
+              <svg
+                viewBox="0 0 420 92"
+                className="ct-svg-block"
+                role="img"
+                aria-label={`Arrival survival probability curve: ${vis.pctText}`}
+              >
+                <line x1="20" y1="70" x2="400" y2="70" stroke="#DEDAD0" strokeWidth="1" />
+                <path d={bellCurve.surviveAreaD} fill="#236B4E" fillOpacity="0.18" />
+                <path d={bellCurve.missAreaD} fill="#B53636" fillOpacity="0.22" />
+                <path
+                  d={bellCurve.curveD}
+                  fill="none"
+                  stroke="#191918"
+                  strokeWidth="2"
+                />
+                <line
+                  x1={bellCurve.cutoffX}
+                  y1="8"
+                  x2={bellCurve.cutoffX}
+                  y2="70"
+                  stroke="#9A5B13"
+                  strokeWidth="1.5"
+                  strokeDasharray="4 3"
+                />
+                <circle
+                  cx={bellCurve.meanX}
+                  cy={bellCurve.meanY}
+                  r="4"
+                  fill={vis.stroke}
+                />
+                <text
+                  x={bellCurve.meanX}
+                  y="86"
+                  textAnchor="middle"
+                  className="ct-svg-mono"
+                >
+                  Exp {formatUtcHhMm(risk.projectedArrivalA1)}
+                </text>
+                <text
+                  x={bellCurve.cutoffX + 6}
+                  y="15"
+                  textAnchor="start"
+                  className="ct-svg-mono-amber"
+                >
+                  {risk.projectedDepartureD2
+                    ? `Cutoff ${formatUtcHhMm(risk.projectedDepartureD2)}`
+                    : 'Target'}
+                </text>
+              </svg>
+              <div className="ct-progress-track">
+                <div
+                  className="ct-progress-fill"
+                  style={{
+                    width: `${vis.barPct}%`,
+                    backgroundColor: vis.stroke,
+                  }}
+                />
+              </div>
             </div>
-            <div className="ct-progress-track">
-              <div
-                className="ct-progress-fill"
-                style={{
-                  width: `${vis.barPct}%`,
-                  backgroundColor: vis.stroke,
-                }}
-              />
+          ) : (
+            <div className="ct-surface-box ct-stack-xs">
+              <div className="ct-card-head">
+                <span className="ct-label-md ct-muted">{t.journey.connectionMargin}</span>
+                <span className="ct-mono-sm ct-muted">AWAITING TELEMETRY</span>
+              </div>
+              <p className="ct-label-md ct-muted">
+                Arrival distribution curve and connection probability appear once live telemetry or simulation results arrive from AWS.
+              </p>
             </div>
-          </div>
+          )}
 
           <div className="ct-metrics-2">
             <div className="ct-metric-tile">
