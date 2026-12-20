@@ -4,6 +4,8 @@ build/
 .aws-sam/
 .env
 .env.local
+frontend/.env.local
+*.zip
 .DS_Store
 *.log
 __pycache__/

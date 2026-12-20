@@ -53,6 +53,7 @@ EVENT_BUS_NAME = os.environ.get("EVENT_BUS_NAME", "catch-train-bus")
 
 SUPPORTED_EVENT_TYPES = frozenset(
     {
+        "JourneyCreated",
         "TelemetryIngested",
         "WeatherRiskChanged",
         "CongestionChanged",

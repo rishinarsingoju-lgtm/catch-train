@@ -9,23 +9,27 @@ import {
   getSharedJourney,
   listJourneyAlerts,
   listJourneys,
+  loadOfflineSnapshot,
   runSimulator,
+  saveOfflineSnapshot,
   selectAlternative,
 } from './api';
 import { AlertsView } from './components/AlertsView';
-import { CatchProbabilityCard } from './components/CatchProbabilityCard';
-import { CorridorMap } from './components/CorridorMap';
 import { HomeView } from './components/HomeView';
+import { JourneyCircleModal } from './components/JourneyCircleModal';
+import { MyJourneyView } from './components/MyJourneyView';
+import { OfflineCardModal } from './components/OfflineCardModal';
 import { PlanBModal } from './components/PlanBModal';
 import { SettingsView } from './components/SettingsView';
-import { ShareCircleModal } from './components/ShareCircleModal';
 import { SimFab } from './components/SimFab';
-import { StationAssistView } from './components/StationAssistView';
+import { StationAssistModal } from './components/StationAssistModal';
+import { getTranslations } from './i18n';
 import type {
   AlertItem,
   CreateJourneyPayload,
   Journey,
   JourneyRisk,
+  OfflineSnapshot,
   PlanBAlternative,
   SharedPublicView,
   ShareResponse,
@@ -33,63 +37,114 @@ import type {
   UserPreferences,
 } from './types';
 
+const LANG_STORAGE_KEY = 'catch-train.language';
+
+function getInitialLanguage(): 'en' | 'hi' {
+  const saved = window.localStorage.getItem(LANG_STORAGE_KEY);
+  return saved === 'hi' ? 'hi' : 'en';
+}
+
 type AppRoute = 'home' | 'journey' | 'alerts' | 'settings';
 
-function formatTimetableDate(): string {
-  const now = new Date();
-  return now
-    .toLocaleDateString('en-GB', {
-      weekday: 'short',
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    })
-    .toUpperCase();
-}
+const BrandMark: React.FC<{ size?: number }> = ({ size = 26 }) => (
+  <svg width={size} height={size} viewBox="0 0 28 28" fill="none" aria-hidden="true">
+    <rect width="28" height="28" rx="6" fill="#B85D3B" />
+    <path
+      d="M6 10H22M6 14H18M6 18H14"
+      stroke="#FAF9F5"
+      strokeWidth="2"
+      strokeLinecap="round"
+    />
+    <circle cx="20" cy="18" r="2.5" fill="#FAF9F5" />
+  </svg>
+);
 
 export const App: React.FC = () => {
   const [route, setRoute] = useState<AppRoute>('home');
   const [journey, setJourney] = useState<Journey | null>(null);
   const [risk, setRisk] = useState<JourneyRisk | null>(null);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [preferences, setPreferences] = useState<UserPreferences>({
-    language: 'en',
+  const [alternatives, setAlternatives] = useState<PlanBAlternative[]>([]);
+  const [offlineSnapshot, setOfflineSnapshot] = useState<OfflineSnapshot | null>(
+    () => loadOfflineSnapshot()
+  );
+  const [preferences, setPreferences] = useState<UserPreferences>(() => ({
+    language: getInitialLanguage(),
     batterySaver: false,
     gpsConsent: true,
     notificationsEnabled: true,
-  });
+  }));
+
+  const t = getTranslations(preferences.language);
+
+  useEffect(() => {
+    window.localStorage.setItem(LANG_STORAGE_KEY, preferences.language);
+    document.documentElement.lang = preferences.language;
+  }, [preferences.language]);
 
   const [submittingJourney, setSubmittingJourney] = useState(false);
   const [runningScenario, setRunningScenario] =
     useState<SimulatorScenario | null>(null);
   const [ackingId, setAckingId] = useState<string | null>(null);
-  const [showStationAssist, setShowStationAssist] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Plan B Modal
+  // Modals / Contextual Views
   const [planBOpen, setPlanBOpen] = useState(false);
   const [planBLoading, setPlanBLoading] = useState(false);
-  const [alternatives, setAlternatives] = useState<PlanBAlternative[]>([]);
   const [redirectUrl, setRedirectUrl] = useState<string | null>(null);
   const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
   const autoOpenedForRiskRef = useRef<string | null>(null);
 
-  // Share Circle Modal
+  const [stationAssistOpen, setStationAssistOpen] = useState(false);
+  const [offlineCardOpen, setOfflineCardOpen] = useState(false);
+
   const [shareOpen, setShareOpen] = useState(false);
   const [shareLoading, setShareLoading] = useState(false);
   const [shareData, setShareData] = useState<ShareResponse | null>(null);
   const [sharePreview, setSharePreview] = useState<SharedPublicView | null>(null);
 
-  const refreshJourneyState = useCallback(async (journeyId: string) => {
-    const [detail, alertList] = await Promise.all([
-      getJourney(journeyId),
-      listJourneyAlerts(journeyId),
-    ]);
-    setJourney(detail.journey);
-    setRisk(detail.latestRisk);
-    setAlerts(alertList);
-  }, []);
+  const persistSnapshot = useCallback(
+    (j: Journey, r: JourneyRisk | null, alts: PlanBAlternative[]) => {
+      const snap: OfflineSnapshot = {
+        cachedAt: new Date().toISOString(),
+        journey: j,
+        risk: r,
+        alternatives: alts,
+      };
+      saveOfflineSnapshot(snap);
+      setOfflineSnapshot(snap);
+    },
+    []
+  );
 
+  const refreshJourneyState = useCallback(
+    async (journeyId: string) => {
+      try {
+        const [detail, alertList] = await Promise.all([
+          getJourney(journeyId),
+          listJourneyAlerts(journeyId),
+        ]);
+        setJourney(detail.journey);
+        setRisk(detail.latestRisk);
+        setAlerts(alertList);
+        persistSnapshot(detail.journey, detail.latestRisk, alternatives);
+      } catch (err) {
+        // Offline / network failure fallback to cached snapshot
+        const cached = loadOfflineSnapshot();
+        if (cached && cached.journey.journeyId === journeyId) {
+          setJourney(cached.journey);
+          setRisk(cached.risk);
+          setAlternatives(cached.alternatives);
+          setOfflineSnapshot(cached);
+        } else {
+          throw err;
+        }
+      }
+    },
+    [alternatives, persistSnapshot]
+  );
+
+  // Resume existing session journey if already created (remains empty-state first for new sessions)
   useEffect(() => {
     listJourneys()
       .then((list) => {
@@ -98,25 +153,49 @@ export const App: React.FC = () => {
         }
         return undefined;
       })
-      .catch(() => undefined);
+      .catch(() => {
+        const cached = loadOfflineSnapshot();
+        if (cached) {
+          setJourney(cached.journey);
+          setRisk(cached.risk);
+          setAlternatives(cached.alternatives);
+        }
+      });
   }, [refreshJourneyState]);
 
-  const openPlanBModal = useCallback(async (journeyId: string) => {
-    setPlanBOpen(true);
-    setPlanBLoading(true);
-    setRedirectUrl(null);
-    try {
-      const alts = await getAlternatives(journeyId);
-      setAlternatives(alts);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Failed to load backup options.'
-      );
-    } finally {
-      setPlanBLoading(false);
-    }
-  }, []);
+  // Battery Saver (15s vs 60s) periodic refresh when a journey is active
+  useEffect(() => {
+    if (!journey) return;
+    const intervalMs = preferences.batterySaver ? 15000 : 30000;
+    const timer = window.setInterval(() => {
+      void refreshJourneyState(journey.journeyId).catch(() => undefined);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [journey, preferences.batterySaver, refreshJourneyState]);
 
+  const openPlanBModal = useCallback(
+    async (journeyId: string) => {
+      setPlanBOpen(true);
+      setPlanBLoading(true);
+      setRedirectUrl(null);
+      try {
+        const alts = await getAlternatives(journeyId);
+        setAlternatives(alts);
+        if (journey) {
+          persistSnapshot(journey, risk, alts);
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Failed to load Plan B options.'
+        );
+      } finally {
+        setPlanBLoading(false);
+      }
+    },
+    [journey, risk, persistSnapshot]
+  );
+
+  // Auto-open Plan B when survival drops < 60%
   useEffect(() => {
     if (!journey || !risk) return;
     if (risk.survivalPercentage < 60 && journey.status !== 'RECOVERING') {
@@ -127,7 +206,7 @@ export const App: React.FC = () => {
     }
   }, [journey, risk, openPlanBModal]);
 
-  const handleSubmitJourney = async (payload: CreateJourneyPayload) => {
+  const handleStartJourney = async (payload: CreateJourneyPayload) => {
     setSubmittingJourney(true);
     setErrorMsg(null);
     try {
@@ -139,7 +218,7 @@ export const App: React.FC = () => {
       setRoute('journey');
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Could not create journey.'
+        err instanceof Error ? err.message : 'Could not start journey.'
       );
     } finally {
       setSubmittingJourney(false);
@@ -161,7 +240,7 @@ export const App: React.FC = () => {
       await refreshJourneyState(journey.journeyId);
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Telemetry simulation failed.'
+        err instanceof Error ? err.message : 'Telemetry update failed.'
       );
     } finally {
       setRunningScenario(null);
@@ -189,7 +268,9 @@ export const App: React.FC = () => {
     try {
       const res = await selectAlternative(journey.journeyId, planId);
       setRedirectUrl(res.redirectUrl);
-      setAlternatives(await getAlternatives(journey.journeyId));
+      const updated = await getAlternatives(journey.journeyId);
+      setAlternatives(updated);
+      persistSnapshot(journey, risk, updated);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not select alternative.'
@@ -203,7 +284,8 @@ export const App: React.FC = () => {
     setErrorMsg(null);
     try {
       await confirmAlternative(journey.journeyId, planId);
-      setAlternatives(await getAlternatives(journey.journeyId));
+      const updated = await getAlternatives(journey.journeyId);
+      setAlternatives(updated);
       await refreshJourneyState(journey.journeyId);
     } catch (err) {
       setErrorMsg(
@@ -225,209 +307,191 @@ export const App: React.FC = () => {
       setSharePreview(await getSharedJourney(created.token));
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Could not generate share link.'
+        err instanceof Error ? err.message : 'Could not create share link.'
       );
     } finally {
       setShareLoading(false);
     }
   };
 
-  const openAlerts = alerts.filter((a) => {
+  const openAlertsCount = alerts.filter((a) => {
     const st = a.state || a.status;
     return st === 'OPEN' || st === 'SEEN' || st === 'ESCALATED';
-  });
-  const activeTier1Alert = openAlerts[0];
+  }).length;
 
   const navItems: { id: AppRoute; label: string; count?: number }[] = [
-    { id: 'home', label: 'Home' },
-    { id: 'journey', label: 'Journey' },
-    { id: 'alerts', label: 'Alerts', count: openAlerts.length },
-    { id: 'settings', label: 'Settings' },
+    { id: 'home', label: t.nav.home },
+    { id: 'journey', label: t.nav.journey },
+    { id: 'alerts', label: t.nav.alerts, count: openAlertsCount },
+    { id: 'settings', label: t.nav.settings },
   ];
 
+  const transferHubCode =
+    journey?.legs?.[0]?.toStationCode === 'SC' ? 'SC' : 'BZA';
+
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="brand">
-            <span className="crest" aria-hidden="true">
-              IR
-            </span>
-            <span className="wordmark">CATCH TRAIN</span>
+    <div className="ct-app-shell">
+      {/* Desktop Left Navigation Rail (220px) */}
+      <aside className="ct-left-rail" aria-label="Sidebar navigation">
+        <div className="ct-stack-lg">
+          <div className="ct-brand-lockup">
+            <BrandMark size={28} />
+            <div className="ct-stack-xs">
+              <span className="ct-wordmark">catch_train</span>
+              <span className="ct-mono-sm ct-muted">{t.nav.railOps}</span>
+            </div>
           </div>
 
-          <nav className="desktop-nav" aria-label="Primary navigation">
+          <nav className="ct-rail-nav" aria-label="Primary navigation">
             {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                className={`top-nav-btn ${route === item.id ? 'active' : ''}`}
+                className={`ct-rail-link ${route === item.id ? 'active' : ''}`}
                 onClick={() => setRoute(item.id)}
               >
-                {item.label}
+                <span>{item.label}</span>
                 {item.count ? (
-                  <span className="nav-count mono">{item.count}</span>
+                  <span className="ct-badge-count">{item.count}</span>
                 ) : null}
               </button>
             ))}
           </nav>
-
-          <div className="date-stamp mono">{formatTimetableDate()}</div>
         </div>
+
+        <div className="ct-rail-status">
+          <div className="ct-card-head">
+            <span className="ct-mono-sm ct-terracotta">{t.nav.corridor}</span>
+            <span
+              className="ct-dot"
+              style={{
+                backgroundColor:
+                  risk && risk.survivalPercentage < 60 ? '#B53636' : '#236B4E',
+              }}
+              aria-hidden="true"
+            />
+          </div>
+          <span className="ct-mono-md">
+            {journey
+              ? journey.title ||
+                `${journey.originStationCode} → ${journey.destinationStationCode}`
+              : t.nav.noActiveRoute}
+          </span>
+          <span className="ct-label-md ct-muted">
+            {risk?.evaluatedAt
+              ? `${risk.evaluatedAt.slice(11, 16)} UTC`
+              : t.nav.readyForSetup}
+          </span>
+        </div>
+      </aside>
+
+      {/* Mobile Header */}
+      <header className="ct-mobile-header">
+        <div className="ct-row-wrap">
+          <BrandMark size={22} />
+          <span className="ct-wordmark">catch_train</span>
+        </div>
+        {journey ? (
+          <span className="ct-pill ct-pill-terracotta ct-mono">
+            {journey.originStationCode} → {journey.destinationStationCode}
+          </span>
+        ) : (
+          <span className="ct-mono-sm ct-muted">{t.nav.timetable}</span>
+        )}
       </header>
 
-      <main className="page-container">
-        {errorMsg && (
-          <div className="error-banner" role="alert">
-            <span>{errorMsg}</span>
-            <button
-              type="button"
-              className="btn-icon"
-              onClick={() => setErrorMsg(null)}
-            >
-              ✕
-            </button>
-          </div>
-        )}
-
-        {route === 'home' && (
-          <HomeView
-            submitting={submittingJourney}
-            onSubmitJourney={(payload) => void handleSubmitJourney(payload)}
-          />
-        )}
-
-        {route === 'journey' && (
-          <div className="stack">
-            <div className="page-head">
-              <span className="eyebrow">ACTIVE TIMETABLE</span>
-              <h1 className="page-title">
-                {journey ? journey.title || 'Active Journey' : 'No Active Journey'}
-              </h1>
+      {/* Fluid Main Workspace */}
+      <main className="ct-main-workspace">
+        <div className="ct-workspace-inner">
+          {errorMsg && (
+            <div className="ct-banner ct-banner-error ct-banner-split" role="alert">
+              <span>{errorMsg}</span>
+              <button
+                type="button"
+                className="ct-link-btn"
+                onClick={() => setErrorMsg(null)}
+              >
+                {t.nav.dismiss}
+              </button>
             </div>
+          )}
 
-            {!journey ? (
-              <div className="card empty-state">
-                <p>No journey has been set up for this session yet.</p>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setRoute('home')}
-                >
-                  Setup Journey on Home
-                </button>
-              </div>
-            ) : (
-              <>
-                {risk && risk.survivalPercentage < 60 && activeTier1Alert && (
-                  <div className="tier1-banner" role="status">
-                    <div>
-                      <div className="tier1-title">{activeTier1Alert.title}</div>
-                      <div className="tier1-msg">{activeTier1Alert.message}</div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={ackingId === activeTier1Alert.alertId}
-                      onClick={() => void handleAckAlert(activeTier1Alert.alertId)}
-                    >
-                      {ackingId === activeTier1Alert.alertId
-                        ? 'Saving...'
-                        : 'Acknowledge'}
-                    </button>
-                  </div>
-                )}
+          {route === 'home' && (
+            <HomeView
+              t={t}
+              submitting={submittingJourney}
+              onStartJourney={(payload) => void handleStartJourney(payload)}
+            />
+          )}
 
-                <CatchProbabilityCard
-                  journey={journey}
-                  risk={risk}
-                  onOpenPlanB={() => void openPlanBModal(journey.journeyId)}
-                  onOpenShare={() => void handleOpenShare()}
-                />
+          {route === 'journey' && (
+            <MyJourneyView
+              t={t}
+              journey={journey}
+              risk={risk}
+              alerts={alerts}
+              ackingId={ackingId}
+              cachedAt={offlineSnapshot?.cachedAt ?? null}
+              onGoHome={() => setRoute('home')}
+              onAcknowledgeAlert={(id) => void handleAckAlert(id)}
+              onOpenPlanB={() => {
+                if (journey) void openPlanBModal(journey.journeyId);
+              }}
+              onOpenStationAssist={() => setStationAssistOpen(true)}
+              onOpenShare={() => void handleOpenShare()}
+              onOpenOfflineCard={() => setOfflineCardOpen(true)}
+            />
+          )}
 
-                <CorridorMap journey={journey} risk={risk} />
+          {route === 'alerts' && (
+            <AlertsView
+              t={t}
+              alerts={alerts}
+              ackingId={ackingId}
+              onAcknowledge={(id) => void handleAckAlert(id)}
+              onOpenPlanB={() => {
+                if (journey) void openPlanBModal(journey.journeyId);
+              }}
+            />
+          )}
 
-                <div className="timetable-card">
-                  {journey.legs.map((leg) => (
-                    <div key={leg.legIndex} className="tt-leg-row">
-                      <div>
-                        <div className="tt-leg-train mono">
-                          LEG {leg.legIndex} · TRAIN {leg.trainNo}
-                          {leg.trainName ? ` · ${leg.trainName}` : ''}
-                        </div>
-                        <div className="tt-leg-route">
-                          {leg.fromStationCode} → {leg.toStationCode}
-                          {leg.platform ? ` · PF ${leg.platform}` : ''}
-                        </div>
-                      </div>
-                      <div className="tt-leg-time mono">
-                        {leg.scheduledDeparture.slice(11, 16)} →{' '}
-                        {leg.scheduledArrival.slice(11, 16)} UTC
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {journey.legs.length >= 2 && (
-                  <div>
-                    <button
-                      type="button"
-                      className="link-btn"
-                      onClick={() => setShowStationAssist((v) => !v)}
-                    >
-                      {showStationAssist
-                        ? 'Hide Transfer Platform Routing'
-                        : 'Show Transfer Platform Routing (BZA / SC)'}
-                    </button>
-                  </div>
-                )}
-
-                {showStationAssist && <StationAssistView />}
-              </>
-            )}
-          </div>
-        )}
-
-        {route === 'alerts' && (
-          <AlertsView
-            alerts={alerts}
-            ackingId={ackingId}
-            onAcknowledge={(id) => void handleAckAlert(id)}
-          />
-        )}
-
-        {route === 'settings' && (
-          <SettingsView
-            preferences={preferences}
-            onPreferencesChange={setPreferences}
-          />
-        )}
+          {route === 'settings' && (
+            <SettingsView
+              t={t}
+              preferences={preferences}
+              onPreferencesChange={setPreferences}
+            />
+          )}
+        </div>
       </main>
 
-      {/* Mobile Bottom Tab Bar */}
-      <nav className="bottom-nav" aria-label="Mobile navigation">
+      {/* Mobile Persistent 4-Item Bottom Nav */}
+      <nav className="ct-bottom-nav" aria-label="Mobile primary navigation">
         {navItems.map((item) => (
           <button
             key={item.id}
             type="button"
-            className={`bottom-tab ${route === item.id ? 'active' : ''}`}
+            className={`ct-bottom-tab ${route === item.id ? 'active' : ''}`}
             onClick={() => setRoute(item.id)}
           >
-            <span className="bottom-tab-label">{item.label}</span>
+            <span>{item.label}</span>
             {item.count ? (
-              <span className="nav-count mono">{item.count}</span>
+              <span className="ct-badge-count">{item.count}</span>
             ) : null}
           </button>
         ))}
       </nav>
 
+      {/* Collapsed Corner Sim Trigger */}
       <SimFab
         hasJourney={Boolean(journey)}
         runningScenario={runningScenario}
         onRunScenario={(sc) => void handleRunScenario(sc)}
       />
 
+      {/* Contextual Modals */}
       <PlanBModal
+        t={t}
         open={planBOpen}
         loading={planBLoading}
         alternatives={alternatives}
@@ -438,12 +502,27 @@ export const App: React.FC = () => {
         onConfirmBooked={(pid) => void handleConfirmBooked(pid)}
       />
 
-      <ShareCircleModal
+      <StationAssistModal
+        t={t}
+        open={stationAssistOpen}
+        initialStationCode={transferHubCode}
+        onClose={() => setStationAssistOpen(false)}
+      />
+
+      <JourneyCircleModal
+        t={t}
         open={shareOpen}
         loading={shareLoading}
         share={shareData}
         preview={sharePreview}
         onClose={() => setShareOpen(false)}
+      />
+
+      <OfflineCardModal
+        t={t}
+        open={offlineCardOpen}
+        snapshot={offlineSnapshot}
+        onClose={() => setOfflineCardOpen(false)}
       />
     </div>
   );

@@ -24,29 +24,28 @@ export const SimFab: React.FC<SimFabProps> = ({
   const [open, setOpen] = useState(false);
 
   return (
-    <div className="sim-fab-wrap">
+    <div className="ct-sim-fab-wrap">
       {open && (
-        <div className="sim-popover" role="dialog" aria-label="Telemetry Simulator">
-          <div className="sim-popover-head">
-            <span className="eyebrow">DEMO SIMULATOR</span>
+        <div className="ct-sim-popover" role="dialog" aria-label="Simulator">
+          <div className="ct-card-head">
+            <span className="ct-mono-sm ct-muted">SIM</span>
             <button
               type="button"
-              className="btn-icon"
+              className="ct-link-btn"
               onClick={() => setOpen(false)}
-              aria-label="Close simulator"
             >
-              ✕
+              Close
             </button>
           </div>
           {!hasJourney ? (
-            <div className="sim-empty">Start a journey first.</div>
+            <div className="ct-mono-sm ct-muted">Start a journey first.</div>
           ) : (
-            <div className="sim-list">
+            <div className="ct-stack-xs">
               {SCENARIOS.map((sc) => (
                 <button
                   key={sc.id}
                   type="button"
-                  className="sim-item-btn"
+                  className="ct-sim-btn"
                   disabled={runningScenario !== null}
                   onClick={() => {
                     onRunScenario(sc.id);
@@ -63,9 +62,9 @@ export const SimFab: React.FC<SimFabProps> = ({
 
       <button
         type="button"
-        className="sim-fab"
+        className="ct-sim-fab"
         onClick={() => setOpen((v) => !v)}
-        title="Open telemetry simulator"
+        aria-label="Toggle simulation trigger"
       >
         {runningScenario ? '...' : 'Sim'}
       </button>

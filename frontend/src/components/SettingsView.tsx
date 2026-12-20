@@ -1,13 +1,16 @@
 import React, { useState } from 'react';
 import { updateUserPreferences } from '../api';
+import type { Translations } from '../i18n';
 import type { UserPreferences } from '../types';
 
 interface SettingsViewProps {
+  t: Translations;
   preferences: UserPreferences;
   onPreferencesChange: (updated: UserPreferences) => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  t,
   preferences,
   onPreferencesChange,
 }) => {
@@ -15,7 +18,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const persistUpdate = async (patch: Partial<UserPreferences>) => {
+  const persistUpdate = async (
+    patch: Partial<UserPreferences>,
+    showBanner = true
+  ) => {
     const optimistic = { ...preferences, ...patch };
     onPreferencesChange(optimistic);
     setSaving(true);
@@ -25,55 +31,58 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const saved = await updateUserPreferences(optimistic);
       onPreferencesChange(saved);
-      setStatusMsg('Preferences saved.');
+      if (showBanner) {
+        setStatusMsg(t.settings.savedBanner);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to save preferences.');
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to save preferences.'
+      );
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div className="stack">
-      <div className="page-head">
-        <span className="eyebrow">PASSENGER PREFERENCES</span>
-        <h1 className="page-title">Settings</h1>
-      </div>
+    <div className="ct-stack-md">
+      <header className="ct-page-header">
+        <h1 className="ct-title-lg">{t.settings.title}</h1>
+        <p className="ct-body-md ct-muted">{t.settings.subtitle}</p>
+      </header>
 
-      <div className="timetable-card">
-        <div className="setting-row">
-          <div>
-            <div className="setting-title">Alert Language</div>
-            <div className="setting-sub">
-              Wording for delay advisories and connection alerts
-            </div>
-          </div>
-          <div className="segmented-mini">
-            <button
-              type="button"
-              className={`mini-btn ${preferences.language === 'en' ? 'active' : ''}`}
-              disabled={saving}
-              onClick={() => void persistUpdate({ language: 'en' })}
-            >
-              English
-            </button>
-            <button
-              type="button"
-              className={`mini-btn ${preferences.language === 'hi' ? 'active' : ''}`}
-              disabled={saving}
-              onClick={() => void persistUpdate({ language: 'hi' })}
-            >
-              हिन्दी
-            </button>
-          </div>
+      <section className="ct-card ct-stack-sm">
+        <h2 className="ct-title-md">{t.settings.languageTitle}</h2>
+        <div className="ct-form-grid-2">
+          <button
+            type="button"
+            className={`ct-btn ${
+              preferences.language === 'en' ? 'ct-btn-primary' : 'ct-btn-secondary'
+            }`}
+            disabled={saving}
+            onClick={() => void persistUpdate({ language: 'en' }, false)}
+          >
+            English
+          </button>
+          <button
+            type="button"
+            className={`ct-btn ${
+              preferences.language === 'hi' ? 'ct-btn-primary' : 'ct-btn-secondary'
+            }`}
+            disabled={saving}
+            onClick={() => void persistUpdate({ language: 'hi' }, false)}
+          >
+            हिन्दी (Hindi)
+          </button>
         </div>
+      </section>
 
-        <label className="setting-row setting-toggle">
-          <div>
-            <div className="setting-title">Battery Saver</div>
-            <div className="setting-sub">
-              Reduce background refresh cadence during long fog delays
-            </div>
+      <section className="ct-card ct-stack-sm">
+        <h2 className="ct-title-md">{t.settings.powerTitle}</h2>
+
+        <label className="ct-setting-row">
+          <div className="ct-stack-xs">
+            <span className="ct-label-lg">{t.settings.batteryTitle}</span>
+            <span className="ct-body-md ct-muted">{t.settings.batteryDesc}</span>
           </div>
           <input
             type="checkbox"
@@ -83,12 +92,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         </label>
 
-        <label className="setting-row setting-toggle">
-          <div>
-            <div className="setting-title">Foreground GPS Consent</div>
-            <div className="setting-sub">
-              Allow consented foreground location updates when rail feeds pause
-            </div>
+        <div className="ct-divider" />
+
+        <label className="ct-setting-row">
+          <div className="ct-stack-xs">
+            <span className="ct-label-lg">{t.settings.gpsTitle}</span>
+            <span className="ct-body-md ct-muted">{t.settings.gpsDesc}</span>
           </div>
           <input
             type="checkbox"
@@ -97,10 +106,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onChange={(e) => void persistUpdate({ gpsConsent: e.target.checked })}
           />
         </label>
-      </div>
+      </section>
 
-      {statusMsg && <div className="ok-banner">{statusMsg}</div>}
-      {errorMsg && <div className="error-banner">{errorMsg}</div>}
+      <section className="ct-card ct-stack-sm">
+        <h2 className="ct-title-md">{t.settings.notificationsTitle}</h2>
+
+        <label className="ct-setting-row">
+          <span className="ct-body-md">{t.settings.highRiskAlertsLabel}</span>
+          <input
+            type="checkbox"
+            checked={preferences.notificationsEnabled}
+            disabled={saving}
+            onChange={(e) =>
+              void persistUpdate({ notificationsEnabled: e.target.checked })
+            }
+          />
+        </label>
+      </section>
+
+      {statusMsg && <div className="ct-banner ct-banner-success">{statusMsg}</div>}
+      {errorMsg && <div className="ct-banner ct-banner-error">{errorMsg}</div>}
     </div>
   );
 };

@@ -38,8 +38,12 @@ if __package__:
         format_utc,
         validate_gps_ping,
     )
+    from .train_feed_port import HttpTrainFeedAdapter
+    from .weather_port import OpenMeteoWeatherAdapter
 else:
     import domain as _domain
+    import train_feed_port as _train_feed_port
+    import weather_port as _weather_port
 
     TelemetryValidationError = _domain.TelemetryValidationError
     TrainTelemetryState = _domain.TrainTelemetryState
@@ -47,6 +51,8 @@ else:
     classify_freshness = _domain.classify_freshness
     format_utc = _domain.format_utc
     validate_gps_ping = _domain.validate_gps_ping
+    HttpTrainFeedAdapter = _train_feed_port.HttpTrainFeedAdapter
+    OpenMeteoWeatherAdapter = _weather_port.OpenMeteoWeatherAdapter
 
 from shared.schemas.dynamodb import PK, SK  # noqa: E402
 from shared.schemas.events import EVENT_SCHEMA_VERSION, EVENT_SOURCE  # noqa: E402
@@ -60,6 +66,54 @@ PING_TTL_SECONDS = 12 * 60 * 60  # 12 hours
 
 _dynamodb_resource: Any = None
 _events_client: Any = None
+_weather_adapter: Any = None
+_train_feed_adapter: Any = None
+
+
+def _get_train_feed_adapter(train_feed_port: Any = None) -> Any:
+    global _train_feed_adapter
+    if train_feed_port is not None:
+        return train_feed_port
+    if _train_feed_adapter is None:
+        _train_feed_adapter = HttpTrainFeedAdapter()
+    return _train_feed_adapter
+
+
+def _get_weather_adapter(weather_port: Any = None) -> Any:
+    global _weather_adapter
+    if weather_port is not None:
+        return weather_port
+    if _weather_adapter is None:
+        _weather_adapter = OpenMeteoWeatherAdapter()
+    return _weather_adapter
+
+
+def _enrich_with_open_meteo(
+    raw: dict[str, Any],
+    *,
+    lat: float | None,
+    lng: float | None,
+    weather_port: Any = None,
+) -> tuple[dict[str, Any], float | None]:
+    """Enrich telemetry with live Open-Meteo visibility if lat/lng present; fail open."""
+    if lat is None or lng is None:
+        return raw, None
+    if raw.get("visibilityMeters") is not None or raw.get("fogSeverity") is not None:
+        # Respect explicit visibility/fog values (e.g. simulator or pre-enriched payload)
+        return raw, None
+
+    adapter = _get_weather_adapter(weather_port)
+    try:
+        snapshot = adapter.get_visibility(lat, lng)
+    except Exception:
+        return raw, None
+
+    if snapshot is None:
+        return raw, None
+
+    enriched = dict(raw)
+    enriched["visibilityMeters"] = snapshot.visibility_meters
+    return enriched, snapshot.fog_risk_score
 
 
 def _get_table(table: Any = None) -> Any:
@@ -281,6 +335,27 @@ def _handle_get_train_status(
         Key={"pk": PK.train(train_no, service_date), "sk": SK.state_latest()}
     ).get("Item")
     if not item:
+        live_pos = _get_train_feed_adapter().get_latest_position(train_no, service_date)
+        if live_pos is not None:
+            freshness = classify_freshness(live_pos.observed_at, now_utc=now_dt)
+            return _json_response(
+                200,
+                {
+                    "trainStatus": {
+                        "trainNo": live_pos.train_no,
+                        "serviceDate": live_pos.service_date,
+                        "latitude": live_pos.lat,
+                        "longitude": live_pos.lng,
+                        "speedKmph": live_pos.speed_kmph,
+                        "lastPingAt": live_pos.observed_at,
+                        "source": live_pos.source,
+                        "isSimulated": live_pos.is_simulated,
+                        "dataAgeSeconds": freshness.data_age_seconds,
+                        "freshnessTier": freshness.freshness_tier,
+                        "showAsLive": freshness.show_as_live,
+                    }
+                },
+            )
         return _json_response(
             404,
             {
@@ -312,6 +387,7 @@ def _handle_post_gps_ping(
     *,
     ddb_table: Any,
     events_client: Any,
+    weather_port: Any = None,
 ) -> dict[str, Any]:
     body = _parse_json_body(event)
     now_dt = datetime.now(timezone.utc)
@@ -338,24 +414,30 @@ def _handle_post_gps_ping(
         else None
     )
 
-    state = build_train_telemetry_state(
-        {
-            "trainNo": ping.train_no,
-            "serviceDate": ping.service_date,
-            "observedAt": ping.observed_at,
-            "latitude": ping.latitude,
-            "longitude": ping.longitude,
-            "speedKmph": ping.speed_kmph,
-            "stationCode": ping.station_code,
-            "delayMinutes": body.get("delayMinutes", existing_state.get("delayMinutes", 0.0)),
-            "visibilityMeters": body.get(
-                "visibilityMeters", existing_state.get("visibilityMeters")
-            ),
-            "source": "GPS",
-            "isSimulated": False,
-        },
-        now_utc=now_dt,
+    gps_raw = {
+        "trainNo": ping.train_no,
+        "serviceDate": ping.service_date,
+        "observedAt": ping.observed_at,
+        "latitude": ping.latitude,
+        "longitude": ping.longitude,
+        "speedKmph": ping.speed_kmph,
+        "stationCode": ping.station_code,
+        "delayMinutes": body.get("delayMinutes", existing_state.get("delayMinutes", 0.0)),
+        "visibilityMeters": body.get("visibilityMeters"),
+        "fogSeverity": body.get("fogSeverity"),
+        "source": "GPS",
+        "isSimulated": False,
+    }
+    enriched_raw, fog_risk_score = _enrich_with_open_meteo(
+        gps_raw,
+        lat=ping.latitude,
+        lng=ping.longitude,
+        weather_port=weather_port,
     )
+    if enriched_raw.get("visibilityMeters") is None:
+        enriched_raw["visibilityMeters"] = existing_state.get("visibilityMeters")
+
+    state = build_train_telemetry_state(enriched_raw, now_utc=now_dt)
 
     _persist_state_and_ping(
         ddb_table,
@@ -393,6 +475,8 @@ def _handle_post_gps_ping(
     }
     if journey_id:
         detail["affectedJourneyIds"] = [str(journey_id)]
+    if fog_risk_score is not None:
+        detail["fogRiskScore"] = fog_risk_score
 
     _publish_event(
         events_client,
@@ -447,13 +531,25 @@ def _handle_scheduled_or_event_ingest(
     *,
     ddb_table: Any,
     events_client: Any,
+    weather_port: Any = None,
 ) -> dict[str, Any]:
     payload, correlation_id, journey_id, now_ref = _unwrap_telemetry_event(event)
     now_dt = datetime.now(timezone.utc)
     ref_time = event.get("evaluatedAt") or payload.get("evaluatedAt") or now_ref
 
+    raw_lat = payload.get("latitude", payload.get("lat"))
+    raw_lng = payload.get("longitude", payload.get("lng", payload.get("lon")))
+    lat_val = float(raw_lat) if raw_lat is not None else None
+    lng_val = float(raw_lng) if raw_lng is not None else None
+    enriched_payload, fog_risk_score = _enrich_with_open_meteo(
+        payload,
+        lat=lat_val,
+        lng=lng_val,
+        weather_port=weather_port,
+    )
+
     try:
-        state = build_train_telemetry_state(payload, now_utc=ref_time)
+        state = build_train_telemetry_state(enriched_payload, now_utc=ref_time)
     except TelemetryValidationError as exc:
         return {"status": "ignored", "reason": str(exc)}
 
@@ -521,6 +617,8 @@ def _handle_scheduled_or_event_ingest(
         }
         if payload.get("affectedJourneyIds"):
             detail["affectedJourneyIds"] = payload["affectedJourneyIds"]
+        if fog_risk_score is not None:
+            detail["fogRiskScore"] = fog_risk_score
 
     _publish_event(
         events_client,
@@ -546,6 +644,7 @@ def lambda_handler(
     *,
     table: Any = None,
     events_client: Any = None,
+    weather_port: Any = None,
 ) -> dict[str, Any]:
     """AWS Lambda entrypoint for HTTP API Gateway v2 and EventBridge/scheduled triggers."""
     ddb_table = _get_table(table)
@@ -557,7 +656,10 @@ def lambda_handler(
             return _handle_get_train_status(event, ddb_table=ddb_table)
         if method == "POST" and raw_path.endswith("/telemetry/gps"):
             return _handle_post_gps_ping(
-                event, ddb_table=ddb_table, events_client=eb_client
+                event,
+                ddb_table=ddb_table,
+                events_client=eb_client,
+                weather_port=weather_port,
             )
         return _json_response(
             404,
@@ -570,7 +672,10 @@ def lambda_handler(
         )
 
     return _handle_scheduled_or_event_ingest(
-        event, ddb_table=ddb_table, events_client=eb_client
+        event,
+        ddb_table=ddb_table,
+        events_client=eb_client,
+        weather_port=weather_port,
     )
 
 

@@ -154,6 +154,25 @@ export interface TransferRoute {
   instructions: string[];
 }
 
+export interface StationNode {
+  nodeId: string;
+  kind: string;
+  label: string;
+  platformNumber?: string;
+  accessible: boolean;
+  coordinates?: { x: number; y: number };
+}
+
+export interface StationEdge {
+  fromNode: string;
+  toNode: string;
+  distanceMeters: number;
+  stepFree: boolean;
+  instruction: string;
+  hasLift?: boolean;
+  hasEscalator?: boolean;
+}
+
 export interface StationLayoutResponse {
   layout: {
     stationCode: string;
@@ -161,6 +180,8 @@ export interface StationLayoutResponse {
     city: string;
     defaultTransferMinutes: number;
     platforms: StationPlatform[];
+    nodes?: StationNode[];
+    edges?: StationEdge[];
   };
   source: string;
   recommendedTransfer?: TransferRoute;
@@ -193,14 +214,11 @@ export interface SharedPublicView {
   };
 }
 
-export interface LocalEventLogItem {
-  eventId: string;
-  emittedAt: string;
-  eventBusName: string;
-  source: string;
-  detailType: string;
-  dispatchedTo: string[];
-  detail: Record<string, unknown>;
+export interface OfflineSnapshot {
+  cachedAt: string;
+  journey: Journey;
+  risk: JourneyRisk | null;
+  alternatives: PlanBAlternative[];
 }
 
 export interface UserPreferences {

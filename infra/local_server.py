@@ -18,6 +18,7 @@ import argparse
 import copy
 import importlib.util
 import json
+import os
 import re
 import sys
 import threading
@@ -36,6 +37,34 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 SLICES_DIR = REPO_ROOT / "slices"
+
+
+def _load_dotenv(env_path: Path | None = None) -> dict[str, str]:
+    """Load key=value pairs from .env into os.environ without overwriting existing vars."""
+    target = env_path or (REPO_ROOT / ".env")
+    loaded: dict[str, str] = {}
+    if not target.is_file():
+        return loaded
+
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and (
+            (value.startswith('"') and value.endswith('"'))
+            or (value.startswith("'") and value.endswith("'"))
+        ):
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+            loaded[key] = os.environ[key]
+    return loaded
+
+
+_load_dotenv()
 
 
 def _load_slice_module(slice_folder: str, module_name: str = "handler") -> Any:
@@ -210,8 +239,9 @@ class InMemoryDynamoTable:
 class LocalCatchTrainRuntime:
     """Wires all 10 vertical slices to shared in-memory DynamoDB & synchronous EventBridge."""
 
-    # Exact consumer mapping from infra/template.yaml
+    # Exact consumer mapping from infra/template.yaml (+ initial risk on JourneyCreated)
     EVENT_CONSUMERS: dict[str, tuple[str, ...]] = {
+        "JourneyCreated": ("connection-risk",),
         "TelemetryIngested": ("connection-risk",),
         "ConnectionRiskEvaluated": (
             "alert-lifecycle",
@@ -596,9 +626,10 @@ def make_http_handler(runtime: LocalCatchTrainRuntime) -> type[BaseHTTPRequestHa
 
 
 def run_smoke_test() -> None:
-    """Start local server on an ephemeral port, verify /api/v1/stations/BZA/layout & /local/events."""
+    """Start local server on an ephemeral port, verify /api/v1/health, /stations/BZA/layout & /local/events."""
     from urllib.request import ProxyHandler, Request, build_opener
 
+    _load_dotenv()
     opener = build_opener(ProxyHandler({}))
     runtime = LocalCatchTrainRuntime()
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(runtime))
@@ -607,6 +638,11 @@ def run_smoke_test() -> None:
     thread.start()
     try:
         base = f"http://127.0.0.1:{port}"
+        with opener.open(f"{base}/api/v1/health") as health_resp:
+            assert health_resp.status == 200
+            health_data = json.loads(health_resp.read().decode("utf-8"))
+            assert health_data["status"] == "ok"
+
         with opener.open(f"{base}/api/v1/stations/BZA/layout?from=1&to=6&stepFree=true") as resp:
             assert resp.status == 200
             data = json.loads(resp.read().decode("utf-8"))
@@ -647,6 +683,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    _load_dotenv()
     if args.smoke_test:
         run_smoke_test()
         return

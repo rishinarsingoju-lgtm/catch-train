@@ -3,6 +3,7 @@ import type {
   CreateJourneyPayload,
   Journey,
   JourneyRisk,
+  OfflineSnapshot,
   PlanBAlternative,
   SharedPublicView,
   ShareResponse,
@@ -16,6 +17,7 @@ export const API_BASE_URL = (
 ).replace(/\/$/, '');
 
 const SESSION_STORAGE_KEY = 'catch-train.sessionId';
+const OFFLINE_CACHE_KEY = 'catch-train.offlineSnapshot';
 
 export function getSessionId(): string {
   const existing = window.localStorage.getItem(SESSION_STORAGE_KEY);
@@ -27,6 +29,24 @@ export function getSessionId(): string {
       : `sess-${Math.random().toString(36).slice(2)}-${Date.now()}`;
   window.localStorage.setItem(SESSION_STORAGE_KEY, generated);
   return generated;
+}
+
+export function saveOfflineSnapshot(snapshot: OfflineSnapshot): void {
+  try {
+    window.localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadOfflineSnapshot(): OfflineSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_CACHE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as OfflineSnapshot;
+  } catch {
+    return null;
+  }
 }
 
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -65,42 +85,6 @@ export async function createJourney(
     }),
   });
   return res.journey;
-}
-
-export async function createDemoJourney(): Promise<Journey> {
-  return createJourney({
-    title: 'BZA → SC → HYB',
-    passengerCount: 1,
-    legs: [
-      {
-        legIndex: 1,
-        trainNo: '12723',
-        trainName: 'Telangana Express',
-        serviceDate: '2026-12-18',
-        fromStationCode: 'BZA',
-        toStationCode: 'SC',
-        scheduledDeparture: '2026-12-18T05:00:00Z',
-        scheduledArrival: '2026-12-18T09:00:00Z',
-        platform: '1',
-      },
-      {
-        legIndex: 2,
-        trainNo: '12760',
-        trainName: 'Charminar Express',
-        serviceDate: '2026-12-18',
-        fromStationCode: 'SC',
-        toStationCode: 'HYB',
-        scheduledDeparture: '2026-12-18T09:26:00Z',
-        scheduledArrival: '2026-12-18T10:10:00Z',
-        platform: '4',
-      },
-    ],
-    preferences: {
-      language: 'en',
-      gpsConsent: true,
-      notificationsEnabled: true,
-    },
-  });
 }
 
 export async function listJourneys(): Promise<Journey[]> {
@@ -238,8 +222,8 @@ export async function runSimulator(params: {
     body: JSON.stringify({
       scenario: params.scenario,
       journeyId: params.journeyId,
-      trainNo: params.trainNo || '12723',
-      serviceDate: params.serviceDate || '2026-12-18',
+      trainNo: params.trainNo,
+      serviceDate: params.serviceDate,
       steps: params.steps ?? 8,
       dispatch: true,
     }),

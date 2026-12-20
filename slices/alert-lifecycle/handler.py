@@ -20,6 +20,7 @@ import os
 import sys
 import uuid
 from datetime import datetime, timezone
+from dataclasses import replace as dataclass_replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,53 @@ CONSUMER_NAME = "alert-lifecycle"
 
 _dynamodb_resource: Any = None
 _events_client: Any = None
+_bedrock_client: Any = None
+
+
+def _get_bedrock_client(bedrock_client: Any = None) -> Any:
+    global _bedrock_client
+    if bedrock_client is not None:
+        return bedrock_client
+    if _bedrock_client is None:
+        _bedrock_client = boto3.client("bedrock-runtime", region_name=AWS_REGION)
+    return _bedrock_client
+
+
+def _reword_alert_with_bedrock(
+    alert: AlertRecord,
+    *,
+    language: str,
+    bedrock_client: Any = None,
+) -> str:
+    """Optionally polish alert wording via Amazon Bedrock; always fail open to template."""
+    model_id = os.environ.get("BEDROCK_MODEL_ID", "").strip()
+    if not model_id:
+        return alert.message
+
+    try:
+        client = _get_bedrock_client(bedrock_client)
+        lang_label = "Hindi" if language == "hi" else "English"
+        prompt = (
+            f"Rewrite this Indian Railways passenger disruption alert clearly and concisely "
+            f"in {lang_label} (max 2 sentences). Do NOT alter numbers, train numbers, or times.\n\n"
+            f"{alert.message}"
+        )
+        resp = client.converse(
+            modelId=model_id,
+            messages=[{"role": "user", "content": [{"text": prompt}]}],
+            inferenceConfig={"maxTokens": 140, "temperature": 0.2},
+        )
+        contents = (
+            ((resp.get("output") or {}).get("message") or {}).get("content") or []
+        )
+        for block in contents:
+            text = block.get("text") if isinstance(block, dict) else None
+            if text and text.strip():
+                return text.strip()
+    except Exception:
+        return alert.message
+
+    return alert.message
 
 
 def _get_table(table: Any = None) -> Any:
@@ -613,6 +661,9 @@ def _handle_eventbridge(
             )
 
         new_alert = decision.new_alert
+        reworded_message = _reword_alert_with_bedrock(new_alert, language=lang)
+        if reworded_message != new_alert.message:
+            new_alert = dataclass_replace(new_alert, message=reworded_message)
         new_dynamo = _alert_to_dynamo_item(
             new_alert,
             now_iso=now_iso,

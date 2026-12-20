@@ -529,7 +529,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: catch-train-disruption-simulator
-      Handler: slices/disruption-simulator/simulator.lambda_handler
+      Handler: slices/disruption-simulator/handler.lambda_handler
       Policies:
         - EventBridgePutEventsPolicy:
             EventBusName:
