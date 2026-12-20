@@ -161,11 +161,29 @@ class InMemoryDynamoTable:
     def put_item(self, *, Item: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         key = (str(Item["pk"]), str(Item["sk"]))
         cond = str(kwargs.get("ConditionExpression") or "")
+        expr_vals = kwargs.get("ExpressionAttributeValues") or {}
         with self._lock:
-            if "attribute_not_exists" in cond and key in self._items:
-                raise ConditionalCheckFailedException(
-                    f"ConditionalCheckFailedException: item {key} already exists"
-                )
+            existing = self._items.get(key)
+            if existing is not None and cond:
+                if "evaluatedAtEpochMs" in cond and ":ev_ms" in expr_vals:
+                    prev_ms = existing.get("evaluatedAtEpochMs")
+                    new_ms = int(expr_vals[":ev_ms"])
+                    if prev_ms is not None and int(prev_ms) > new_ms:
+                        raise ConditionalCheckFailedException(
+                            f"ConditionalCheckFailedException: stale evaluatedAtEpochMs {new_ms} < {prev_ms}"
+                        )
+                    if (
+                        prev_ms is not None
+                        and int(prev_ms) == new_ms
+                        and "sourceDetailType <> :ti" not in cond
+                    ):
+                        raise ConditionalCheckFailedException(
+                            "ConditionalCheckFailedException: same-second lower-precedence event"
+                        )
+                elif "attribute_not_exists" in cond:
+                    raise ConditionalCheckFailedException(
+                        f"ConditionalCheckFailedException: item {key} already exists"
+                    )
             self._items[key] = copy.deepcopy(Item)
             return {}
 

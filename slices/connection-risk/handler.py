@@ -21,6 +21,7 @@ from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 
 # Ensure repository root is importable when running directly or packaged at slice root
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +35,7 @@ if __package__:
         evaluate_connection_risk,
         format_utc_iso,
         haversine_km,
+        parse_utc_datetime,
     )
 else:
     import domain as _domain
@@ -43,6 +45,7 @@ else:
     evaluate_connection_risk = _domain.evaluate_connection_risk
     format_utc_iso = _domain.format_utc_iso
     haversine_km = _domain.haversine_km
+    parse_utc_datetime = _domain.parse_utc_datetime
 
 from shared.schemas.dynamodb import GSI1PK, PK, SK  # noqa: E402
 from shared.schemas.events import EVENT_SOURCE, create_event_envelope  # noqa: E402
@@ -183,7 +186,19 @@ def _handle_get_journey_risk(
     risk_dto = {
         k: v
         for k, v in clean_item.items()
-        if k not in {"pk", "sk", "gsi1pk", "gsi1sk", "entityType", "createdAt", "updatedAt", "ttl"}
+        if k
+        not in {
+            "pk",
+            "sk",
+            "gsi1pk",
+            "gsi1sk",
+            "entityType",
+            "createdAt",
+            "updatedAt",
+            "ttl",
+            "evaluatedAtEpochMs",
+            "sourceDetailType",
+        }
     }
     return _json_response(200, {"risk": risk_dto})
 
@@ -316,6 +331,49 @@ def _resolve_transfer_minutes(
     return float(layout.get("defaultTransferMinutes", DEFAULT_TRANSFER_MINUTES))
 
 
+def _put_risk_item_if_newer(
+    ddb_table: Any,
+    *,
+    risk_item: dict[str, Any],
+    event_epoch_ms: int,
+    has_explicit_delay: bool,
+) -> bool:
+    """Atomically write RISK#LATEST only if no newer evaluation already exists."""
+    item = _to_dynamodb_decimal(risk_item)
+    cond = (
+        "attribute_not_exists(evaluatedAt) "
+        "OR evaluatedAtEpochMs < :ev_ms "
+        "OR (attribute_not_exists(evaluatedAtEpochMs) AND evaluatedAt < :ev_iso)"
+    )
+    expr_vals: dict[str, Any] = {
+        ":ev_ms": event_epoch_ms,
+        ":ev_iso": str(risk_item["evaluatedAt"]),
+    }
+    if has_explicit_delay:
+        cond += " OR (evaluatedAtEpochMs = :ev_ms AND sourceDetailType <> :ti)"
+        expr_vals[":ti"] = "TelemetryIngested"
+
+    try:
+        ddb_table.put_item(
+            Item=item,
+            ConditionExpression=cond,
+            ExpressionAttributeValues=expr_vals,
+        )
+        return True
+    except TypeError:
+        # Simple unit-test mocks may accept only put_item(Item=...)
+        ddb_table.put_item(Item=item)
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+    except Exception as exc:
+        if "ConditionalCheckFailed" in type(exc).__name__ or "ConditionalCheckFailed" in str(exc):
+            return False
+        raise
+
+
 def _build_latest_risk_item(
     *,
     journey_id: str,
@@ -326,6 +384,8 @@ def _build_latest_risk_item(
     inbound_delay_minutes: float,
     fog_severity: str,
     correlation_id: str,
+    source_detail_type: str,
+    evaluated_at_epoch_ms: int,
     now_iso: str,
     ttl_epoch: int,
 ) -> dict[str, Any]:
@@ -347,6 +407,8 @@ def _build_latest_risk_item(
         "ttl": ttl_epoch,
         "journeyId": journey_id,
         "evaluatedAt": result.evaluated_at,
+        "evaluatedAtEpochMs": evaluated_at_epoch_ms,
+        "sourceDetailType": source_detail_type,
         "overallRiskLevel": result.risk_level,
         "survivalProbability": result.survival_probability,
         "survivalPercentage": result.survival_percentage,
@@ -417,6 +479,26 @@ def _evaluate_journey(
     prev_risk = prev_risk_resp.get("Item") or {}
     previous_risk_level = prev_risk.get("overallRiskLevel")
 
+    observed_at = detail.get("lastObservedAt") or detail.get("isoTs") or occurred_at
+    raw_delay = detail.get("delayMinutes", detail.get("averageDelayMinutes"))
+
+    event_dt = parse_utc_datetime(occurred_at)
+    event_epoch_ms = int(event_dt.timestamp() * 1000)
+    prev_eval_raw = prev_risk.get("evaluatedAt")
+    if prev_eval_raw:
+        try:
+            prev_eval_dt = parse_utc_datetime(str(prev_eval_raw))
+            if event_dt < prev_eval_dt:
+                return None
+            if (
+                event_dt == prev_eval_dt
+                and raw_delay is None
+                and prev_risk.get("inboundDelayMinutes") is not None
+            ):
+                return None
+        except ValueError:
+            pass
+
     prefs = journey.get("preferences") or {}
     mobility_assistance = bool(prefs.get("mobilityAssistance", False))
     required_transfer = _resolve_transfer_minutes(
@@ -426,10 +508,11 @@ def _evaluate_journey(
         leg2.get("platform"),
     )
 
-    inbound_delay = float(detail.get("delayMinutes", prev_risk.get("inboundDelayMinutes", 0.0)))
+    inbound_delay = float(
+        raw_delay if raw_delay is not None else prev_risk.get("inboundDelayMinutes", 0.0)
+    )
     fog_severity = _infer_fog_severity(detail)
     congestion_level = str(detail.get("congestionLevel") or "CLEAR")
-    observed_at = detail.get("lastObservedAt") or detail.get("isoTs") or occurred_at
 
     ema_speed = detail.get("speedKmph")
     remaining_dist_km = detail.get("remainingDistanceKm")
@@ -477,11 +560,20 @@ def _evaluate_journey(
         inbound_delay_minutes=inbound_delay,
         fog_severity=fog_severity,
         correlation_id=correlation_id,
+        source_detail_type=detail_type,
+        evaluated_at_epoch_ms=event_epoch_ms,
         now_iso=now_iso,
         ttl_epoch=ttl_epoch,
     )
 
-    ddb_table.put_item(Item=_to_dynamodb_decimal(risk_item))
+    written = _put_risk_item_if_newer(
+        ddb_table,
+        risk_item=risk_item,
+        event_epoch_ms=event_epoch_ms,
+        has_explicit_delay=raw_delay is not None,
+    )
+    if not written:
+        return None
 
     event_detail: dict[str, Any] = {
         "journeyId": journey_id,
@@ -667,7 +759,31 @@ if __name__ == "__main__":
     assert eb_entry["EventBusName"] == "catch-train-bus"
     assert eb_entry["DetailType"] == "ConnectionRiskEvaluated"
 
-    # 2. Test HTTP GET /api/v1/journeys/{id}/risk (200 OK)
+    # 2. Verify out-of-order older event does NOT overwrite newer evaluation
+    older_eb_event = {
+        "version": "0",
+        "id": "evt-sim-older",
+        "detail-type": "TelemetryIngested",
+        "source": "catch-train",
+        "time": "2026-12-18T07:10:00Z",
+        "detail": {
+            "trainNo": "12723",
+            "serviceDate": "2026-12-18",
+            "isoTs": "2026-12-18T07:10:00Z",
+            "delayMinutes": 4.0,
+            "speedKmph": 75.0,
+            "visibilityMeters": 1400.0,
+            "fogZone": False,
+            "fogSeverity": "NONE",
+            "operationalStatus": "ON_TIME",
+            "source": "SIM",
+        },
+    }
+    stale_res = lambda_handler(older_eb_event, None, table=mock_table, events_client=mock_events)
+    assert stale_res["evaluatedCount"] == 0
+    assert float(store[("JOURNEY#jrn-demo-1", "RISK#LATEST")]["inboundDelayMinutes"]) == 25.0
+
+    # 3. Test HTTP GET /api/v1/journeys/{id}/risk (200 OK)
     http_ok = {
         "version": "2.0",
         "routeKey": "GET /api/v1/journeys/{id}/risk",
