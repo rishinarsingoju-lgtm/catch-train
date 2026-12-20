@@ -87,6 +87,7 @@ export const App: React.FC = () => {
     useState<SimulatorScenario | null>(null);
   const [ackingId, setAckingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [simNotice, setSimNotice] = useState<string | null>(null);
 
   // Modals / Contextual Views
   const [planBOpen, setPlanBOpen] = useState(false);
@@ -94,6 +95,11 @@ export const App: React.FC = () => {
   const [redirectUrl, setRedirectUrl] = useState<string | null>(null);
   const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
   const autoOpenedForRiskRef = useRef<string | null>(null);
+  const alternativesRef = useRef<PlanBAlternative[]>(alternatives);
+  alternativesRef.current = alternatives;
+  const inFlightRefreshRef = useRef<Promise<void> | null>(null);
+  const lastRefreshAtRef = useRef<number>(0);
+  const simSeqRef = useRef<number>(0);
 
   const [stationAssistOpen, setStationAssistOpen] = useState(false);
   const [offlineCardOpen, setOfflineCardOpen] = useState(false);
@@ -118,42 +124,63 @@ export const App: React.FC = () => {
   );
 
   const refreshJourneyState = useCallback(
-    async (journeyId: string) => {
-      try {
-        const [detail, alertList] = await Promise.all([
-          getJourney(journeyId),
-          listJourneyAlerts(journeyId),
-        ]);
-        setJourney(detail.journey);
-        setRisk(detail.latestRisk);
-        setAlerts(alertList);
-        persistSnapshot(detail.journey, detail.latestRisk, alternatives);
-      } catch (err) {
-        // Offline / network failure fallback to cached snapshot
-        const cached = loadOfflineSnapshot();
-        if (cached && cached.journey.journeyId === journeyId) {
-          setJourney(cached.journey);
-          setRisk(cached.risk);
-          setAlternatives(cached.alternatives);
-          setOfflineSnapshot(cached);
-        } else {
-          throw err;
-        }
+    async (journeyId: string): Promise<{ risk: JourneyRisk | null; alertCount: number }> => {
+      if (inFlightRefreshRef.current) {
+        await inFlightRefreshRef.current;
+        return { risk: null, alertCount: 0 };
       }
+
+      let latest: { risk: JourneyRisk | null; alertCount: number } = {
+        risk: null,
+        alertCount: 0,
+      };
+
+      const task = (async () => {
+        try {
+          const [detail, alertList] = await Promise.all([
+            getJourney(journeyId),
+            listJourneyAlerts(journeyId),
+          ]);
+          lastRefreshAtRef.current = Date.now();
+          setJourney(detail.journey);
+          setRisk(detail.latestRisk);
+          setAlerts(alertList);
+          persistSnapshot(detail.journey, detail.latestRisk, alternativesRef.current);
+          latest = { risk: detail.latestRisk, alertCount: alertList.length };
+        } catch (err) {
+          const cached = loadOfflineSnapshot();
+          if (cached && cached.journey.journeyId === journeyId) {
+            setJourney(cached.journey);
+            setRisk(cached.risk);
+            setAlternatives(cached.alternatives);
+            setOfflineSnapshot(cached);
+          } else {
+            throw err;
+          }
+        } finally {
+          inFlightRefreshRef.current = null;
+        }
+      })();
+
+      inFlightRefreshRef.current = task;
+      await task;
+      return latest;
     },
-    [alternatives, persistSnapshot]
+    [persistSnapshot]
   );
 
-  // Resume existing session journey if already created (remains empty-state first for new sessions)
+  // Resume existing session journey ONCE on mount
   useEffect(() => {
+    let active = true;
     listJourneys()
       .then((list) => {
-        if (list.length > 0) {
+        if (active && list.length > 0) {
           return refreshJourneyState(list[0].journeyId);
         }
         return undefined;
       })
       .catch(() => {
+        if (!active) return;
         const cached = loadOfflineSnapshot();
         if (cached) {
           setJourney(cached.journey);
@@ -161,25 +188,30 @@ export const App: React.FC = () => {
           setAlternatives(cached.alternatives);
         }
       });
-  }, [refreshJourneyState]);
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Battery Saver (15s vs 30s) periodic refresh when a journey is active
+  // Single controlled polling interval tied only to active journeyId & batterySaver
+  const activeJourneyId = journey?.journeyId ?? null;
   useEffect(() => {
-    if (!journey) return;
+    if (!activeJourneyId) return;
     const intervalMs = preferences.batterySaver ? 15000 : 30000;
     const timer = window.setInterval(() => {
-      void refreshJourneyState(journey.journeyId).catch(() => undefined);
+      void refreshJourneyState(activeJourneyId).catch(() => undefined);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [journey, preferences.batterySaver, refreshJourneyState]);
+  }, [activeJourneyId, preferences.batterySaver, refreshJourneyState]);
 
-  // Refresh state cleanly whenever navigating to Journey or Alerts tab
+  // Refresh cleanly on tab switch only if stale (> 4s since last fetch)
   useEffect(() => {
-    if (!journey) return;
-    if (route === 'journey' || route === 'alerts') {
-      void refreshJourneyState(journey.journeyId).catch(() => undefined);
+    if (!activeJourneyId) return;
+    if ((route === 'journey' || route === 'alerts') && Date.now() - lastRefreshAtRef.current > 4000) {
+      void refreshJourneyState(activeJourneyId).catch(() => undefined);
     }
-  }, [route, journey?.journeyId, refreshJourneyState]);
+  }, [route, activeJourneyId, refreshJourneyState]);
 
   const openPlanBModal = useCallback(
     async (journeyId: string) => {
@@ -249,11 +281,12 @@ export const App: React.FC = () => {
 
   const handleRunScenario = async (scenario: SimulatorScenario) => {
     if (!journey) return;
+    const seq = ++simSeqRef.current;
     setRunningScenario(scenario);
     setErrorMsg(null);
+    setSimNotice(null);
     const prevEval = risk?.evaluatedAt ?? '';
     const prevCorr = risk?.correlationId ?? '';
-    const prevAlertCount = alerts.length;
 
     try {
       await runSimulator({
@@ -264,32 +297,43 @@ export const App: React.FC = () => {
         steps: 8,
       });
 
-      // Poll briefly while EventBridge processes simulator -> connection-risk -> alert-lifecycle
-      for (const delayMs of [1200, 1500, 2000, 2500]) {
-        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-        const [detail, alertList] = await Promise.all([
-          getJourney(journey.journeyId),
-          listJourneyAlerts(journey.journeyId),
-        ]);
-        setJourney(detail.journey);
-        setRisk(detail.latestRisk);
-        setAlerts(alertList);
-        persistSnapshot(detail.journey, detail.latestRisk, alternatives);
-
-        const r = detail.latestRisk;
-        const riskChanged = Boolean(
-          r && (r.evaluatedAt !== prevEval || r.correlationId !== prevCorr)
-        );
-        if (riskChanged && (alertList.length !== prevAlertCount || r!.survivalPercentage >= 85)) {
+      // Bounded 2-step check (~1.8s, optional +2s) while EventBridge completes evaluation
+      let updatedRisk: JourneyRisk | null = null;
+      let alertCount = alerts.length;
+      for (const waitMs of [1800, 2200]) {
+        await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+        if (simSeqRef.current !== seq) return;
+        const res = await refreshJourneyState(journey.journeyId);
+        updatedRisk = res.risk;
+        alertCount = res.alertCount;
+        if (
+          updatedRisk &&
+          (updatedRisk.evaluatedAt !== prevEval || updatedRisk.correlationId !== prevCorr)
+        ) {
           break;
         }
       }
+
+      if (simSeqRef.current !== seq) return;
+      if (updatedRisk && updatedRisk.evaluatedAt === prevEval && updatedRisk.correlationId === prevCorr) {
+        setSimNotice(
+          `${scenario} dispatched to EventBridge. Refresh in a few seconds if the backend risk timestamp has not updated yet.`
+        );
+      } else if (updatedRisk && updatedRisk.survivalPercentage >= 85 && alertCount === 0) {
+        setSimNotice(
+          `${scenario} applied (+${Math.round(updatedRisk.inboundDelayMinutes)}m delay). Remaining buffer (+${Math.round(updatedRisk.projectedBufferMinutes)} min) is still >= 85% ON TRACK, so no alert was triggered.`
+        );
+      }
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Simulator run failed.'
-      );
+      if (simSeqRef.current === seq) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Simulator run failed.'
+        );
+      }
     } finally {
-      setRunningScenario(null);
+      if (simSeqRef.current === seq) {
+        setRunningScenario(null);
+      }
     }
   };
 
@@ -468,6 +512,18 @@ export const App: React.FC = () => {
                 type="button"
                 className="ct-link-btn"
                 onClick={() => setErrorMsg(null)}
+              >
+                {t.nav.dismiss}
+              </button>
+            </div>
+          )}
+          {simNotice && (
+            <div className="ct-banner ct-banner-warning ct-banner-split" role="status">
+              <span>{simNotice}</span>
+              <button
+                type="button"
+                className="ct-link-btn"
+                onClick={() => setSimNotice(null)}
               >
                 {t.nav.dismiss}
               </button>

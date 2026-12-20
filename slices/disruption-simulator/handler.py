@@ -6,7 +6,7 @@ import json
 import os
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -100,15 +100,27 @@ def lambda_handler(
         steps = int(body.get("steps", 8))
         dispatch = bool(body.get("dispatch", True))
 
+        now_utc = datetime.now(timezone.utc)
         service_date = str(
             body.get("serviceDate")
-            or datetime.now(timezone.utc).date().isoformat()
+            or now_utc.date().isoformat()
+        )
+        # Anchor simulation end near current UTC time so events remain newer than
+        # prior live RailRadar/GPS timestamps (never stale 06:00:00Z).
+        span_seconds = max(0, steps - 1) * 5 + (
+            1100 if scenario == "COMPLETE_BLACKOUT_AND_RECOVERY" else 0
+        )
+        default_start_iso = (
+            (now_utc - timedelta(seconds=span_seconds))
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
         )
         cfg = SimulationConfig(
             train_no=str(body.get("trainNo") or "12723"),
             service_date=service_date,
             journey_id=body.get("journeyId") or "jrn-sim-12723",
-            start_time_utc=f"{service_date}T06:00:00Z",
+            start_time_utc=str(body.get("startTimeUtc") or default_start_iso),
             steps=steps,
         )
         try:
