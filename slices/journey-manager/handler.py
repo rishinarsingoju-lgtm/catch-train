@@ -60,6 +60,12 @@ else:
     transition_journey_status = _domain.transition_journey_status
     validate_preferences = _domain.validate_preferences
 
+from shared.ports.indian_railways_feed import (  # noqa: E402
+    LiveLegScheduleAndStatus,
+    TrainFeedConfigError,
+    TrainFeedLookupError,
+    fetch_leg_schedule_and_live,
+)
 from shared.schemas.dynamodb import GSI1PK, GSI1SK, PK, SK  # noqa: E402
 from shared.schemas.events import EVENT_SCHEMA_VERSION, EVENT_SOURCE  # noqa: E402
 
@@ -346,11 +352,57 @@ def _strip_dynamo_keys(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _resolve_missing_leg_schedules(
+    raw_legs: list[Any],
+    *,
+    train_feed_fetcher: Any = None,
+) -> tuple[list[dict[str, Any]], list[LiveLegScheduleAndStatus]]:
+    fetcher = train_feed_fetcher or fetch_leg_schedule_and_live
+    resolved_legs: list[dict[str, Any]] = []
+    live_snapshots: list[LiveLegScheduleAndStatus] = []
+
+    for idx, raw_leg in enumerate(raw_legs, start=1):
+        if not isinstance(raw_leg, dict):
+            raise JourneyValidationError(f"Leg {idx} must be an object.")
+        leg_copy = dict(raw_leg)
+        has_dep = bool(leg_copy.get("scheduledDeparture"))
+        has_arr = bool(leg_copy.get("scheduledArrival"))
+
+        if not has_dep or not has_arr:
+            train_no = str(leg_copy.get("trainNo") or "").strip()
+            service_date = str(leg_copy.get("serviceDate") or "").strip()
+            from_stn = str(leg_copy.get("fromStationCode") or "").strip().upper()
+            to_stn = str(leg_copy.get("toStationCode") or "").strip().upper()
+            if not (train_no and service_date and from_stn and to_stn):
+                raise JourneyValidationError(
+                    f"Leg {idx} requires trainNo, serviceDate, fromStationCode, and toStationCode."
+                )
+
+            snap = fetcher(
+                train_no=train_no,
+                service_date=service_date,
+                from_station_code=from_stn,
+                to_station_code=to_stn,
+            )
+            leg_copy["scheduledDeparture"] = snap.scheduled_departure
+            leg_copy["scheduledArrival"] = snap.scheduled_arrival
+            if snap.train_name and not leg_copy.get("trainName"):
+                leg_copy["trainName"] = snap.train_name
+            if snap.platform and not leg_copy.get("platform"):
+                leg_copy["platform"] = snap.platform
+            live_snapshots.append(snap)
+
+        resolved_legs.append(leg_copy)
+
+    return resolved_legs, live_snapshots
+
+
 def _handle_create_journey(
     event: dict[str, Any],
     *,
     ddb_table: Any,
     events_client: Any,
+    train_feed_fetcher: Any = None,
 ) -> dict[str, Any]:
     session_id = _require_session_id(event)
     if not session_id:
@@ -365,11 +417,34 @@ def _handle_create_journey(
     now_iso = format_utc(now_dt)
     ttl_epoch = int(now_dt.timestamp()) + JOURNEY_TTL_SECONDS
 
+    raw_legs = body.get("legs") or []
+    if not isinstance(raw_legs, list):
+        return _json_response(
+            400, {"error": {"code": "VALIDATION_ERROR", "message": "legs must be a list."}}
+        )
+
+    try:
+        resolved_legs, live_snapshots = _resolve_missing_leg_schedules(
+            raw_legs, train_feed_fetcher=train_feed_fetcher
+        )
+    except TrainFeedConfigError as exc:
+        return _json_response(
+            503, {"error": {"code": "TRAIN_FEED_NOT_CONFIGURED", "message": str(exc)}}
+        )
+    except TrainFeedLookupError as exc:
+        return _json_response(
+            502, {"error": {"code": "TRAIN_FEED_LOOKUP_FAILED", "message": str(exc)}}
+        )
+    except JourneyValidationError as exc:
+        return _json_response(
+            400, {"error": {"code": "VALIDATION_ERROR", "message": str(exc)}}
+        )
+
     try:
         journey = build_and_validate_journey(
             journey_id=journey_id,
             user_id=session_id,
-            raw_legs=body.get("legs") or [],
+            raw_legs=resolved_legs,
             title=body.get("title"),
             passenger_count=int(body.get("passengerCount", 1)),
             raw_preferences=body.get("preferences"),
@@ -411,6 +486,38 @@ def _handle_create_journey(
             "preferences": journey.preferences.to_dict(),
         },
     )
+
+    for snap in live_snapshots:
+        telemetry_detail: dict[str, Any] = {
+            "trainNo": snap.train_no,
+            "serviceDate": snap.service_date,
+            "isoTs": snap.observed_at,
+            "stationCode": snap.current_station_code or snap.from_station_code,
+            "nextStationCode": snap.to_station_code,
+            "delayMinutes": snap.delay_minutes,
+            "operationalStatus": "DELAYED" if snap.delay_minutes >= 5.0 else "ON_TIME",
+            "source": snap.provider,
+            "is_simulated": False,
+            "isSimulated": False,
+            "affectedJourneyIds": [journey.journey_id],
+        }
+        if snap.speed_kmph is not None:
+            telemetry_detail["speedKmph"] = snap.speed_kmph
+        if snap.latitude is not None:
+            telemetry_detail["latitude"] = snap.latitude
+        if snap.longitude is not None:
+            telemetry_detail["longitude"] = snap.longitude
+        if snap.platform is not None:
+            telemetry_detail["platform"] = snap.platform
+
+        _publish_event(
+            events_client,
+            detail_type="TelemetryIngested",
+            journey_id=journey.journey_id,
+            correlation_id=correlation_id,
+            occurred_at=snap.observed_at,
+            detail=telemetry_detail,
+        )
 
     return _json_response(201, {"journey": _strip_dynamo_keys(meta_item)})
 
@@ -768,6 +875,7 @@ def lambda_handler(
     *,
     table: Any = None,
     events_client: Any = None,
+    train_feed_fetcher: Any = None,
 ) -> dict[str, Any]:
     """AWS Lambda entrypoint for HTTP API Gateway v2 and EventBridge triggers."""
     ddb_table = _get_table(table)
@@ -777,7 +885,10 @@ def lambda_handler(
         method, raw_path = _http_method_and_path(event)
         if method == "POST" and raw_path.endswith("/journeys"):
             return _handle_create_journey(
-                event, ddb_table=ddb_table, events_client=eb_client
+                event,
+                ddb_table=ddb_table,
+                events_client=eb_client,
+                train_feed_fetcher=train_feed_fetcher,
             )
         if method == "GET" and raw_path.endswith("/journeys"):
             return _handle_list_journeys(event, ddb_table=ddb_table)
@@ -999,7 +1110,86 @@ if __name__ == "__main__":
     ]
     assert published == ["JourneyCreated", "JourneyCompleted"], published
 
+    # 7. Missing TRAIN_FEED_API_KEY without explicit times -> 503 clear error (no hardcoded fallback)
+    orig_key = os.environ.pop("TRAIN_FEED_API_KEY", None)
+    try:
+        missing_key_res = lambda_handler(
+            {
+                "rawPath": "/api/v1/journeys",
+                "headers": {"X-Session-Id": "sess-owner"},
+                "body": json.dumps(
+                    {
+                        "legs": [
+                            {
+                                "trainNo": "12951",
+                                "serviceDate": "2026-12-21",
+                                "fromStationCode": "MMCT",
+                                "toStationCode": "KOTA",
+                            }
+                        ]
+                    }
+                ),
+                "requestContext": {"http": {"method": "POST"}},
+            },
+            None,
+            table=mock_table,
+            events_client=mock_events,
+        )
+        assert missing_key_res["statusCode"] == 503
+        assert json.loads(missing_key_res["body"])["error"]["code"] == "TRAIN_FEED_NOT_CONFIGURED"
+    finally:
+        if orig_key is not None:
+            os.environ["TRAIN_FEED_API_KEY"] = orig_key
+
+    # 8. Live RailCore lookup via train_feed_fetcher -> populates schedule & emits TelemetryIngested
+    mock_live_events = MagicMock()
+    mock_live_events.put_events.return_value = {"FailedEntryCount": 0, "Entries": [{"EventId": "eb-2"}]}
+    fake_fetcher = lambda **kw: LiveLegScheduleAndStatus(
+        provider="RAILCORE",
+        train_no=kw["train_no"],
+        train_name="Tejas Rajdhani",
+        service_date=kw["service_date"],
+        from_station_code=kw["from_station_code"],
+        to_station_code=kw["to_station_code"],
+        scheduled_departure="2026-12-21T11:30:00Z",
+        scheduled_arrival="2026-12-21T20:15:00Z",
+        platform="3",
+        delay_minutes=14.0,
+        speed_kmph=92.0,
+        latitude=25.22,
+        longitude=75.87,
+        current_station_code="KOTA",
+        observed_at="2026-12-21T18:00:00Z",
+    )
+    live_create = lambda_handler(
+        {
+            "rawPath": "/api/v1/journeys",
+            "headers": {"X-Session-Id": "sess-owner"},
+            "body": json.dumps(
+                {
+                    "journeyId": "jrn-live-railcore",
+                    "legs": [
+                        {
+                            "trainNo": "12951",
+                            "serviceDate": "2026-12-21",
+                            "fromStationCode": "MMCT",
+                            "toStationCode": "KOTA",
+                        }
+                    ],
+                }
+            ),
+            "requestContext": {"http": {"method": "POST"}},
+        },
+        None,
+        table=mock_table,
+        events_client=mock_live_events,
+        train_feed_fetcher=fake_fetcher,
+    )
+    assert live_create["statusCode"] == 201
+    live_pub = [c.kwargs["Entries"][0]["DetailType"] for c in mock_live_events.put_events.call_args_list]
+    assert live_pub == ["JourneyCreated", "TelemetryIngested"], live_pub
+
     print(
         f"JOURNEY_HANDLER_SMOKE_TEST_OK | status_flow=ACTIVE->{eb_risk['journeyStatus']}->"
-        f"{eb_book['journeyStatus']}->{comp_body['journey']['status']} | published={published}"
+        f"{eb_book['journeyStatus']}->{comp_body['journey']['status']} | published={published} | live_pub={live_pub}"
     )

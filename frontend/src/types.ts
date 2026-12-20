@@ -36,8 +36,8 @@ export interface JourneyLeg {
   serviceDate: string;
   fromStationCode: string;
   toStationCode: string;
-  scheduledDeparture: string;
-  scheduledArrival: string;
+  scheduledDeparture?: string;
+  scheduledArrival?: string;
   platform?: string;
 }
 

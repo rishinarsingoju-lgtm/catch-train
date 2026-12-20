@@ -317,21 +317,32 @@ def upsert_lambda_function(
 ) -> str:
     """Create or idempotently update a Python 3.12 Lambda function from zip bytes."""
     zip_bytes = zip_path.read_bytes()
-    env_vars = {
+    env_vars: dict[str, str] = {
         "TABLE_NAME": TABLE_NAME,
         "EVENT_BUS_NAME": EVENT_BUS_NAME,
         "SNS_TOPIC_NAME": SNS_TOPIC_NAME,
         "SNS_TOPIC_ARN": sns_topic_arn,
         "AWS_ACCOUNT_ID": role_arn.split(":")[4],
     }
+    for opt_key in ("TRAIN_FEED_API_URL", "TRAIN_FEED_API_KEY", "OPEN_METEO_BASE_URL", "BEDROCK_MODEL_ID"):
+        val = os.environ.get(opt_key, "").strip()
+        if val:
+            env_vars[opt_key] = val
 
+    existing_cfg: dict[str, Any] = {}
     try:
-        lambda_client.get_function(FunctionName=spec.function_name)
+        existing_cfg = lambda_client.get_function(FunctionName=spec.function_name).get("Configuration") or {}
         exists = True
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "ResourceNotFoundException":
             raise
         exists = False
+
+    if exists:
+        prev_env = ((existing_cfg.get("Environment") or {}).get("Variables")) or {}
+        for opt_key in ("TRAIN_FEED_API_URL", "TRAIN_FEED_API_KEY", "OPEN_METEO_BASE_URL", "BEDROCK_MODEL_ID"):
+            if opt_key not in env_vars and prev_env.get(opt_key):
+                env_vars[opt_key] = str(prev_env[opt_key])
 
     if not exists:
         for attempt in range(4):

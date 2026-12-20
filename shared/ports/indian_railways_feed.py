@@ -1,0 +1,449 @@
+"""Live Indian Railways schedule & position adapter (RailCore & RailRadar).
+
+Uses Python stdlib urllib only (zero extra pip packages).
+Reads TRAIN_FEED_API_URL and TRAIN_FEED_API_KEY from os.environ:
+- RailCore:  GET {base}/trains/{train_no}/live          (header: X-RailCore-Key)
+- RailRadar: GET {base}/trains/{train_no} & .../live   (header: Authorization: Bearer ...)
+
+Does NOT fall back to hardcoded times or simulated telemetry when configured
+for journey lookup; raises TrainFeedConfigError or TrainFeedLookupError.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+DEFAULT_RAILCORE_BASE_URL = "https://ir.railcore.tech/v1"
+DEFAULT_RAILRADAR_BASE_URL = "https://api.railradar.in/v1"
+DEFAULT_TIMEOUT_SECONDS = 6.0
+
+
+class TrainFeedError(RuntimeError):
+    """Base error for live Indian Railways feed lookups."""
+
+
+class TrainFeedConfigError(TrainFeedError):
+    """Raised when TRAIN_FEED_API_KEY (or provider config) is missing."""
+
+
+class TrainFeedLookupError(TrainFeedError):
+    """Raised when live train schedule/status lookup fails or returns incomplete data."""
+
+
+@dataclass(frozen=True, slots=True)
+class LiveLegScheduleAndStatus:
+    """Resolved schedule + live running status for one train leg."""
+
+    provider: Literal["RAILCORE", "RAILRADAR"]
+    train_no: str
+    train_name: str | None
+    service_date: str
+    from_station_code: str
+    to_station_code: str
+    scheduled_departure: str  # ISO 8601 UTC
+    scheduled_arrival: str  # ISO 8601 UTC
+    platform: str | None
+    delay_minutes: float
+    speed_kmph: float | None
+    latitude: float | None
+    longitude: float | None
+    current_station_code: str | None
+    observed_at: str  # ISO 8601 UTC
+
+
+def detect_provider(base_url: str) -> Literal["RAILCORE", "RAILRADAR"]:
+    lower = base_url.strip().lower()
+    if "railradar" in lower:
+        return "RAILRADAR"
+    return "RAILCORE"
+
+
+def _normalize_base_url(raw_url: str | None) -> tuple[str, Literal["RAILCORE", "RAILRADAR"]]:
+    raw = (raw_url if raw_url is not None else os.environ.get("TRAIN_FEED_API_URL", "")).strip()
+    if not raw:
+        return DEFAULT_RAILCORE_BASE_URL, "RAILCORE"
+    provider = detect_provider(raw)
+    cleaned = raw.rstrip("/")
+    return cleaned, provider
+
+
+def _http_get_json(
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    req = Request(url, headers=headers, method="GET")
+    try:
+        with urlopen(req, timeout=timeout_seconds) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read().decode("utf-8", errors="replace")
+            if status >= 400:
+                raise TrainFeedLookupError(f"Railway API returned HTTP {status} for {url}")
+            parsed = json.loads(body)
+    except HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:240]
+        raise TrainFeedLookupError(
+            f"Railway API HTTP {exc.code} ({exc.reason}): {err_body or url}"
+        ) from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise TrainFeedLookupError(f"Railway API request failed: {exc}") from exc
+    except ValueError as exc:
+        raise TrainFeedLookupError(f"Railway API returned invalid JSON: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise TrainFeedLookupError("Railway API returned unexpected non-object JSON payload.")
+    return parsed
+
+
+def _unwrap_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    for key in ("data", "result", "train", "payload"):
+        sub = payload.get(key)
+        if isinstance(sub, dict):
+            return sub
+    return payload
+
+
+def _parse_time_to_utc(
+    raw_val: Any,
+    *,
+    service_date: str,
+    day_offset: int = 0,
+) -> str | None:
+    if raw_val is None:
+        return None
+    text = str(raw_val).strip()
+    if not text or text in {"--", "-", "N/A", "SRC", "DST"}:
+        return None
+
+    # Full ISO datetime
+    if "T" in text or re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}", text):
+        norm = text.replace(" ", "T")
+        if norm.endswith("Z"):
+            norm = norm[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(norm)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST_TZ)
+            return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except ValueError:
+            pass
+
+    # HH:MM or HH:MM:SS in IST relative to service_date + day_offset
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", text)
+    if m:
+        hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            base_d = datetime.fromisoformat(f"{service_date}T00:00:00").date()
+            target_d = base_d + timedelta(days=max(0, day_offset))
+            dt_ist = datetime(
+                target_d.year, target_d.month, target_d.day, hh, mm, ss, tzinfo=IST_TZ
+            )
+            return dt_ist.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return None
+
+
+def _extract_stops(data: dict[str, Any]) -> list[dict[str, Any]]:
+    for key in (
+        "route",
+        "stations",
+        "stops",
+        "schedule",
+        "routeStations",
+        "stationList",
+        "timetable",
+    ):
+        val = data.get(key)
+        if isinstance(val, list) and val:
+            return [s for s in val if isinstance(s, dict)]
+    return []
+
+
+def _stop_code(stop: dict[str, Any]) -> str:
+    for k in ("stationCode", "station_code", "code", "stnCode", "station"):
+        v = stop.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip().upper()
+        if isinstance(v, dict) and v.get("code"):
+            return str(v["code"]).strip().upper()
+    return ""
+
+
+def _stop_day_offset(stop: dict[str, Any]) -> int:
+    for k in ("day", "dayCount", "dayNumber", "day_offset", "dayOffset"):
+        v = stop.get(k)
+        if v is not None:
+            try:
+                num = int(v)
+                return max(0, num - 1) if k in {"day", "dayCount", "dayNumber"} and num >= 1 else max(0, num)
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
+def _first_present(obj: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for k in keys:
+        if obj.get(k) is not None and str(obj.get(k)).strip() != "":
+            return obj[k]
+    return None
+
+
+def _to_float_or_none(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_leg_schedule_and_live(
+    *,
+    train_no: str,
+    service_date: str,
+    from_station_code: str,
+    to_station_code: str,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+) -> LiveLegScheduleAndStatus:
+    """Fetch scheduled times, live delay, platform, and coords from RailCore or RailRadar."""
+    resolved_key = (
+        api_key if api_key is not None else os.environ.get("TRAIN_FEED_API_KEY", "")
+    ).strip()
+    if not resolved_key:
+        raise TrainFeedConfigError(
+            "Live railway lookup requires TRAIN_FEED_API_KEY on the backend environment."
+        )
+
+    resolved_base, provider = _normalize_base_url(base_url)
+    clean_train = train_no.strip()
+    from_code = from_station_code.strip().upper()
+    to_code = to_station_code.strip().upper()
+
+    if provider == "RAILCORE":
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "catch-train/1.0",
+            "X-RailCore-Key": resolved_key,
+        }
+        url = f"{resolved_base}/trains/{quote(clean_train)}/live"
+        raw_live = _http_get_json(url, headers=headers, timeout_seconds=timeout_seconds)
+        merged = _unwrap_payload(raw_live)
+    else:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "catch-train/1.0",
+            "Authorization": f"Bearer {resolved_key}",
+        }
+        sched_url = f"{resolved_base}/trains/{quote(clean_train)}"
+        live_url = f"{resolved_base}/trains/{quote(clean_train)}/live"
+        raw_sched = _http_get_json(sched_url, headers=headers, timeout_seconds=timeout_seconds)
+        raw_live = _http_get_json(live_url, headers=headers, timeout_seconds=timeout_seconds)
+        sched_data = _unwrap_payload(raw_sched)
+        live_data = _unwrap_payload(raw_live)
+        merged = {**sched_data, **live_data}
+        if not _extract_stops(merged) and _extract_stops(sched_data):
+            merged["route"] = _extract_stops(sched_data)
+
+    stops = _extract_stops(merged)
+    from_stop = next((s for s in stops if _stop_code(s) == from_code), None)
+    to_stop = next((s for s in stops if _stop_code(s) == to_code), None)
+
+    dep_iso: str | None = None
+    arr_iso: str | None = None
+    if from_stop is not None:
+        dep_raw = _first_present(
+            from_stop,
+            (
+                "scheduledDeparture",
+                "scheduled_departure",
+                "departureTime",
+                "departure_time",
+                "std",
+                "schDep",
+                "dep",
+                "departure",
+            ),
+        )
+        dep_iso = _parse_time_to_utc(
+            dep_raw, service_date=service_date, day_offset=_stop_day_offset(from_stop)
+        )
+    if to_stop is not None:
+        arr_raw = _first_present(
+            to_stop,
+            (
+                "scheduledArrival",
+                "scheduled_arrival",
+                "arrivalTime",
+                "arrival_time",
+                "sta",
+                "schArr",
+                "arr",
+                "arrival",
+            ),
+        )
+        arr_iso = _parse_time_to_utc(
+            arr_raw, service_date=service_date, day_offset=_stop_day_offset(to_stop)
+        )
+
+    # Top-level fallback only if provider returned a direct leg response without route array
+    if dep_iso is None:
+        dep_iso = _parse_time_to_utc(
+            _first_present(merged, ("scheduledDeparture", "scheduled_departure", "departureTime")),
+            service_date=service_date,
+        )
+    if arr_iso is None:
+        arr_iso = _parse_time_to_utc(
+            _first_present(merged, ("scheduledArrival", "scheduled_arrival", "arrivalTime")),
+            service_date=service_date,
+        )
+
+    if not dep_iso or not arr_iso:
+        raise TrainFeedLookupError(
+            f"{provider} did not return scheduled times for Train {clean_train} "
+            f"between {from_code} and {to_code} on {service_date}."
+        )
+
+    # Overnight arrival guard if provider omitted dayCount
+    if arr_iso <= dep_iso:
+        dep_dt = datetime.fromisoformat(dep_iso.replace("Z", "+00:00"))
+        arr_dt = datetime.fromisoformat(arr_iso.replace("Z", "+00:00"))
+        while arr_dt <= dep_dt:
+            arr_dt = arr_dt + timedelta(days=1)
+        arr_iso = arr_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    platform_raw = None
+    if from_stop is not None:
+        platform_raw = _first_present(
+            from_stop, ("platform", "expectedPlatform", "platformNumber", "pf")
+        )
+    if platform_raw is None:
+        platform_raw = _first_present(
+            merged, ("platform", "expectedPlatform", "platformNumber")
+        )
+
+    loc = merged.get("currentLocation") if isinstance(merged.get("currentLocation"), dict) else {}
+    lat = _to_float_or_none(
+        _first_present(merged, ("lat", "latitude"))
+        or _first_present(loc, ("lat", "latitude"))
+    )
+    lng = _to_float_or_none(
+        _first_present(merged, ("lng", "lon", "longitude"))
+        or _first_present(loc, ("lng", "lon", "longitude"))
+    )
+
+    delay_val = _to_float_or_none(
+        _first_present(
+            merged,
+            ("delayMinutes", "delay_minutes", "lateByMinutes", "delayMins", "delay"),
+        )
+    )
+    speed_val = _to_float_or_none(
+        _first_present(merged, ("speedKmph", "speed_kmph", "currentSpeed", "speed"))
+    )
+
+    obs_raw = _first_present(
+        merged, ("observedAt", "updatedAt", "lastUpdated", "isoTs", "timestamp")
+    )
+    observed_at = (
+        _parse_time_to_utc(obs_raw, service_date=service_date)
+        or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+
+    curr_stn = _first_present(
+        merged, ("currentStationCode", "currentStation", "lastStationCode", "stationCode")
+    )
+    train_name = _first_present(merged, ("trainName", "train_name", "name"))
+
+    return LiveLegScheduleAndStatus(
+        provider=provider,
+        train_no=clean_train,
+        train_name=str(train_name).strip() if train_name else None,
+        service_date=service_date,
+        from_station_code=from_code,
+        to_station_code=to_code,
+        scheduled_departure=dep_iso,
+        scheduled_arrival=arr_iso,
+        platform=str(platform_raw).strip() if platform_raw is not None else None,
+        delay_minutes=delay_val if delay_val is not None else 0.0,
+        speed_kmph=speed_val,
+        latitude=lat,
+        longitude=lng,
+        current_station_code=str(curr_stn).strip().upper() if curr_stn else None,
+        observed_at=observed_at,
+    )
+
+
+def fetch_train_live_position(
+    *,
+    train_no: str,
+    service_date: str,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+) -> dict[str, Any] | None:
+    """Fetch live coordinates & speed for a train; returns None when unconfigured/unavailable."""
+    resolved_key = (
+        api_key if api_key is not None else os.environ.get("TRAIN_FEED_API_KEY", "")
+    ).strip()
+    if not resolved_key:
+        return None
+
+    resolved_base, provider = _normalize_base_url(base_url)
+    clean_train = train_no.strip()
+    headers: dict[str, str] = {"Accept": "application/json", "User-Agent": "catch-train/1.0"}
+    if provider == "RAILCORE":
+        headers["X-RailCore-Key"] = resolved_key
+    else:
+        headers["Authorization"] = f"Bearer {resolved_key}"
+
+    url = f"{resolved_base}/trains/{quote(clean_train)}/live"
+    try:
+        raw = _http_get_json(url, headers=headers, timeout_seconds=timeout_seconds)
+    except TrainFeedError:
+        return None
+
+    data = _unwrap_payload(raw)
+    loc = data.get("currentLocation") if isinstance(data.get("currentLocation"), dict) else {}
+    lat = _to_float_or_none(
+        _first_present(data, ("lat", "latitude"))
+        or _first_present(loc, ("lat", "latitude"))
+    )
+    lng = _to_float_or_none(
+        _first_present(data, ("lng", "lon", "longitude"))
+        or _first_present(loc, ("lng", "lon", "longitude"))
+    )
+    if lat is None or lng is None:
+        return None
+
+    obs_raw = _first_present(
+        data, ("observedAt", "updatedAt", "lastUpdated", "isoTs", "timestamp")
+    )
+    observed_at = (
+        _parse_time_to_utc(obs_raw, service_date=service_date)
+        or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+    speed = _to_float_or_none(
+        _first_present(data, ("speedKmph", "speed_kmph", "currentSpeed", "speed"))
+    )
+    return {
+        "provider": provider,
+        "trainNo": clean_train,
+        "serviceDate": service_date,
+        "lat": lat,
+        "lng": lng,
+        "speedKmph": speed if speed is not None else 0.0,
+        "observedAt": observed_at,
+        "source": provider,
+        "isSimulated": False,
+    }

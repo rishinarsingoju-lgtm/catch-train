@@ -379,7 +379,7 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
             </div>
             <span className="ct-mono-sm ct-muted">
               {risk?.evaluatedAt
-                ? `${risk.evaluatedAt.slice(11, 16)} UTC`
+                ? `${risk.evaluatedAt.slice(11, 19)} UTC`
                 : t.journey.awaitingTelemetry}
             </span>
           </div>

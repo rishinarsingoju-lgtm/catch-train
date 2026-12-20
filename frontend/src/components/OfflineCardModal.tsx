@@ -91,8 +91,8 @@ export const OfflineCardModal: React.FC<OfflineCardModalProps> = ({
                 {snapshot.journey.legs.map((leg) => (
                   <div key={leg.legIndex} className="ct-mono-sm">
                     {t.journey.train} {leg.trainNo} · {leg.fromStationCode} → {leg.toStationCode}{' '}
-                    ({leg.scheduledDeparture.slice(11, 16)} →{' '}
-                    {leg.scheduledArrival.slice(11, 16)} UTC)
+                    ({leg.scheduledDeparture ? leg.scheduledDeparture.slice(11, 16) : '--:--'} →{' '}
+                    {leg.scheduledArrival ? leg.scheduledArrival.slice(11, 16) : '--:--'} UTC)
                   </div>
                 ))}
               </div>

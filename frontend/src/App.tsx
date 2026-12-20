@@ -224,6 +224,20 @@ export const App: React.FC = () => {
       });
       await refreshJourneyState(created.journeyId);
       setRoute('journey');
+
+      // Poll briefly for asynchronous EventBridge risk evaluation triggered by TelemetryIngested
+      for (const waitMs of [900, 1400, 2000]) {
+        await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+        const detail = await getJourney(created.journeyId);
+        setJourney(detail.journey);
+        setRisk(detail.latestRisk);
+        if (detail.latestRisk) {
+          const alertList = await listJourneyAlerts(created.journeyId);
+          setAlerts(alertList);
+          persistSnapshot(detail.journey, detail.latestRisk, alternatives);
+          break;
+        }
+      }
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not start journey.'

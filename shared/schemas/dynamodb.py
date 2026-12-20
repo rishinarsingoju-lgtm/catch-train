@@ -88,7 +88,16 @@ TrainOperationalStatus: TypeAlias = Literal[
     "CANCELLED",
 ]
 
-TelemetrySource: TypeAlias = Literal["NTES", "GPS", "SIMULATOR", "MANUAL"]
+TelemetrySource: TypeAlias = Literal[
+    "RAILCORE",
+    "RAILRADAR",
+    "NTES",
+    "GPS",
+    "SIM",
+    "SIMULATOR",
+    "CACHE",
+    "MANUAL",
+]
 
 CongestionLevel: TypeAlias = Literal["CLEAR", "MODERATE", "HEAVY", "BLOCKED"]
 
