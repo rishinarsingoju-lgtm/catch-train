@@ -349,7 +349,10 @@ def upsert_lambda_function(
                     Description=f"catch-train {spec.slice_name} slice",
                 )
                 _wait_lambda_ready(lambda_client, spec.function_name)
-                return str(resp["FunctionArn"])
+                cfg = lambda_client.get_function_configuration(
+                    FunctionName=spec.function_name
+                )
+                return str(cfg["FunctionArn"])
             except ClientError as exc:
                 if (
                     exc.response["Error"]["Code"] == "InvalidParameterValueException"
@@ -359,10 +362,9 @@ def upsert_lambda_function(
                     continue
                 raise
 
-    resp = lambda_client.update_function_code(
+    lambda_client.update_function_code(
         FunctionName=spec.function_name,
         ZipFile=zip_bytes,
-        Publish=True,
     )
     _wait_lambda_ready(lambda_client, spec.function_name)
     lambda_client.update_function_configuration(
@@ -375,7 +377,12 @@ def upsert_lambda_function(
         Environment={"Variables": env_vars},
     )
     _wait_lambda_ready(lambda_client, spec.function_name)
-    return str(resp["FunctionArn"])
+    # Publish immutable snapshot after code & env config are both updated,
+    # while returning the unqualified ($LATEST) ARN so API Gateway & EventBridge
+    # match the function resource policy cleanly across all redeploys.
+    lambda_client.publish_version(FunctionName=spec.function_name)
+    cfg = lambda_client.get_function_configuration(FunctionName=spec.function_name)
+    return str(cfg["FunctionArn"])
 
 
 def _ensure_lambda_permission(
@@ -560,14 +567,29 @@ def wire_http_api_routes(
 
 
 def smoke_test_health_endpoint() -> dict[str, Any]:
-    """Probe live HTTP API Gateway /api/v1/health endpoint."""
-    url = f"https://{HTTP_API_ID}.execute-api.{AWS_REGION}.amazonaws.com/{HTTP_STAGE_NAME}/api/v1/health"
+    """Probe live HTTP API Gateway /api/v1/health and /api/v1/journeys."""
+    base = f"https://{HTTP_API_ID}.execute-api.{AWS_REGION}.amazonaws.com/{HTTP_STAGE_NAME}"
+    url = f"{base}/api/v1/health"
     req = Request(url, method="GET")
     with urlopen(req, timeout=10) as resp:
         body = json.loads(resp.read().decode("utf-8"))
         if resp.status != 200 or body.get("status") != "ok":
             raise RuntimeError(f"Unexpected health response ({resp.status}): {body}")
-        return {"url": url, "statusCode": resp.status, "body": body}
+
+    # Verify journey-manager is reachable (unauthenticated GET returns 401, not 500)
+    journeys_url = f"{base}/api/v1/journeys"
+    j_status = None
+    try:
+        with urlopen(Request(journeys_url, method="GET"), timeout=10) as j_resp:
+            j_status = j_resp.status
+    except HTTPError as exc:
+        j_status = exc.code
+        if exc.code >= 500:
+            raise RuntimeError(
+                f"journeys endpoint failed with HTTP {exc.code}: {exc.read().decode('utf-8', 'ignore')}"
+            ) from exc
+
+    return {"url": url, "statusCode": resp.status, "body": body, "journeysProbeStatus": j_status}
 
 
 def main() -> None:
