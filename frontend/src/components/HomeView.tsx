@@ -1,4 +1,8 @@
 import React, { useMemo, useState } from 'react';
+import {
+  STATIONS_GEO,
+  computeTrainSchedule,
+} from '../data/stationsGeo';
 import type { Translations } from '../i18n';
 import type { CreateJourneyPayload } from '../types';
 
@@ -7,16 +11,6 @@ interface HomeViewProps {
   submitting: boolean;
   onStartJourney: (payload: CreateJourneyPayload) => void;
 }
-
-const STATION_PRESETS: Record<string, string> = {
-  BZA: 'Vijayawada Jn',
-  SC: 'Secunderabad Jn',
-  HYB: 'Hyderabad Deccan',
-  VSKP: 'Visakhapatnam Jn',
-  NDLS: 'New Delhi',
-  CNB: 'Kanpur Central',
-  KZJ: 'Kazipet Jn',
-};
 
 function parseStationCode(input: string): string {
   const token = input.split('—')[0].split('·')[0].trim().toUpperCase();
@@ -51,40 +45,34 @@ export const HomeView: React.FC<HomeViewProps> = ({
     Boolean(fromCode && t1 && toCode && serviceDate) &&
     (mode === 'single' || Boolean(hubCode && t2));
 
-  // Deterministic pre-booking risk estimate for valid user inputs
+  // Real haversine + train-specific deterministic schedule & risk estimate
   const preview = useMemo(() => {
     if (!isFormComplete) return null;
-    if (mode === 'single') {
-      return {
-        survivalPct: 94,
-        badge: 'ON TRACK',
-        badgeVariant: 'success' as const,
-        expectedArr: '09:08',
-        cutoff: 'DIRECT',
-        walkMin: '0 min',
-        bufferText: 'Direct',
-        fogAvg: '+8m',
-        rationale: `Train ${t1} operates direct from ${fromCode} to ${toCode} with no transfer interchange risk.`,
-      };
-    }
+    const est = computeTrainSchedule({
+      mode,
+      fromCode,
+      toCode,
+      hubCode,
+      train1No: t1,
+      train2No: t2,
+      serviceDate,
+    });
     return {
-      survivalPct: 86,
-      badge: 'ON TRACK',
-      badgeVariant: 'success' as const,
-      expectedArr: '09:14',
-      cutoff: '09:26',
-      walkMin: '8 min',
-      bufferText: '+18m',
-      fogAvg: '+14m',
-      rationale: `Train ${t1} historical winter mist drift into ${hubCode} leaves an estimated +18m buffer before ${t2} departs.`,
+      ...est,
+      bufferText:
+        mode === 'single'
+          ? 'Direct'
+          : est.netBufferMinutes >= 0
+            ? `+${est.netBufferMinutes}m`
+            : `${est.netBufferMinutes}m`,
     };
-  }, [isFormComplete, mode, t1, t2, fromCode, hubCode, toCode]);
+  }, [isFormComplete, mode, t1, t2, fromCode, hubCode, toCode, serviceDate]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    if (!isFormComplete) {
+    if (!isFormComplete || !preview) {
       setFormError(t.home.errIncomplete);
       return;
     }
@@ -104,8 +92,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             serviceDate,
             fromStationCode: fromCode,
             toStationCode: toCode,
-            scheduledDeparture: `${serviceDate}T05:00:00Z`,
-            scheduledArrival: `${serviceDate}T09:00:00Z`,
+            scheduledDeparture: preview.leg1DepartureIso,
+            scheduledArrival: preview.leg1ArrivalIso,
             platform: '1',
           },
         ],
@@ -128,8 +116,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
           serviceDate,
           fromStationCode: fromCode,
           toStationCode: hubCode,
-          scheduledDeparture: `${serviceDate}T05:00:00Z`,
-          scheduledArrival: `${serviceDate}T09:00:00Z`,
+          scheduledDeparture: preview.leg1DepartureIso,
+          scheduledArrival: preview.leg1ArrivalIso,
           platform: '1',
         },
         {
@@ -138,13 +126,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
           serviceDate,
           fromStationCode: hubCode,
           toStationCode: toCode,
-          scheduledDeparture: `${serviceDate}T09:26:00Z`,
-          scheduledArrival: `${serviceDate}T10:10:00Z`,
-          platform: '6',
+          scheduledDeparture: preview.leg2DepartureIso || preview.leg1ArrivalIso,
+          scheduledArrival: preview.leg2ArrivalIso || preview.leg1ArrivalIso,
+          platform: '4',
         },
       ],
     });
   };
+
+  const pillClass =
+    preview?.badgeVariant === 'error'
+      ? 'ct-pill-error'
+      : preview?.badgeVariant === 'warning'
+        ? 'ct-pill-warning'
+        : 'ct-pill-success';
 
   return (
     <div className="ct-stack-lg">
@@ -263,8 +258,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             )}
 
             <datalist id="ct-station-list">
-              {Object.entries(STATION_PRESETS).map(([code, name]) => (
-                <option key={code} value={`${code} — ${name}`} />
+              {Object.values(STATIONS_GEO).map((stn) => (
+                <option key={stn.code} value={`${stn.code} — ${stn.name}`} />
               ))}
             </datalist>
 
@@ -302,10 +297,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <span className="ct-display-lg ct-mono">{preview.survivalPct}%</span>
                   <div className="ct-stack-xs">
                     <span className="ct-label-sm ct-muted">{t.home.survivalRate}</span>
-                    <span className="ct-pill ct-pill-success">{preview.badge}</span>
+                    <span className={`ct-pill ${pillClass}`}>{preview.badge}</span>
                   </div>
                 </div>
-                <span className="ct-mono-sm ct-muted">{t.home.preBookingCheck}</span>
+                <span className="ct-mono-sm ct-muted">
+                  {preview.leg1DistanceKm + preview.leg2DistanceKm} km
+                </span>
               </div>
 
               <div className="ct-surface-box ct-stack-xs">
@@ -316,7 +313,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       : `${t1} ${t.home.direct}`}
                   </span>
                   <span className="ct-mono-sm ct-amber">
-                    {mode === 'connecting' ? preview.cutoff : t.home.direct}
+                    {mode === 'connecting'
+                      ? `${preview.cutoffHhMm} UTC`
+                      : t.home.direct}
                   </span>
                 </div>
                 <svg
@@ -353,10 +352,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   />
                   <circle cx="175" cy="14" r="4" fill="#236B4E" />
                   <text x="175" y="86" textAnchor="middle" className="ct-svg-mono">
-                    Exp {preview.expectedArr}
+                    Exp {preview.expectedArrivalHhMm}
                   </text>
                   <text x="285" y="86" textAnchor="middle" className="ct-svg-mono-amber">
-                    {mode === 'connecting' ? `Cutoff ${preview.cutoff}` : t.home.direct}
+                    {mode === 'connecting' ? `Cutoff ${preview.cutoffHhMm}` : t.home.direct}
                   </text>
                 </svg>
               </div>
@@ -364,19 +363,25 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <div className="ct-metrics-4">
                 <div className="ct-metric-tile">
                   <span className="ct-label-sm ct-muted">{t.home.arrival}</span>
-                  <span className="ct-mono-md">{preview.expectedArr}</span>
+                  <span className="ct-mono-md">{preview.expectedArrivalHhMm}</span>
                 </div>
                 <div className="ct-metric-tile">
                   <span className="ct-label-sm ct-muted">{t.home.walk}</span>
-                  <span className="ct-mono-md">{preview.walkMin}</span>
+                  <span className="ct-mono-md">{preview.walkMinutes} min</span>
                 </div>
                 <div className="ct-metric-tile">
                   <span className="ct-label-sm ct-muted">{t.home.buffer}</span>
-                  <span className="ct-mono-md ct-green">{preview.bufferText}</span>
+                  <span
+                    className={`ct-mono-md ${
+                      preview.netBufferMinutes < 0 ? 'ct-crimson' : 'ct-green'
+                    }`}
+                  >
+                    {preview.bufferText}
+                  </span>
                 </div>
                 <div className="ct-metric-tile">
                   <span className="ct-label-sm ct-muted">{t.home.fogAvg}</span>
-                  <span className="ct-mono-md">{preview.fogAvg}</span>
+                  <span className="ct-mono-md">+{preview.fogAvgMinutes}m</span>
                 </div>
               </div>
 

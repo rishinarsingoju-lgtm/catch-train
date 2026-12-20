@@ -1,6 +1,12 @@
-import React from 'react';
+import React, { useMemo } from 'react';
+import {
+  buildBaselineRiskFromSchedule,
+  formatUtcHhMm,
+  haversineKm,
+} from '../data/stationsGeo';
 import type { Translations } from '../i18n';
 import type { AlertItem, FreshnessTier, Journey, JourneyRisk } from '../types';
+import { CorridorLeafletMap } from './CorridorLeafletMap';
 
 interface MyJourneyViewProps {
   t: Translations;
@@ -17,15 +23,15 @@ interface MyJourneyViewProps {
   onOpenOfflineCard: () => void;
 }
 
-function getRiskVisuals(risk: JourneyRisk | null): {
+function getRiskVisuals(risk: JourneyRisk): {
   pct: number;
   label: string;
   stroke: string;
   badgeCls: string;
   numberCls: string;
 } {
-  const pct = risk ? Math.round(risk.survivalPercentage) : 92;
-  const level = risk?.overallRiskLevel ?? 'ON_TRACK';
+  const pct = Math.round(risk.survivalPercentage);
+  const level = risk.overallRiskLevel;
   if (level === 'MISSED' || level === 'CRITICAL' || level === 'HIGH_RISK' || pct < 60) {
     return {
       pct,
@@ -53,26 +59,39 @@ function getRiskVisuals(risk: JourneyRisk | null): {
   };
 }
 
-function getFreshnessVisuals(tier?: FreshnessTier): {
+function getFreshnessVisuals(
+  risk: JourneyRisk,
+  hasLiveOrSimTelemetry: boolean
+): {
   text: string;
   cls: string;
   dotColor: string;
   modeLabel: string;
 } {
+  if (!hasLiveOrSimTelemetry) {
+    return {
+      text: 'SCHEDULED · ESTIMATED',
+      cls: 'ct-pill-neutral',
+      dotColor: '#5E5B54',
+      modeLabel: 'SCHEDULED CORRIDOR',
+    };
+  }
+
+  const tier: FreshnessTier | undefined = risk.freshnessTier;
   switch (tier) {
-    case 'FRESH':
+    case 'BLACKOUT':
       return {
-        text: 'FRESH · LIVE',
-        cls: 'ct-pill-success',
-        dotColor: '#236B4E',
-        modeLabel: 'LIVE TELEMETRY',
+        text: 'BLACKOUT · >15M',
+        cls: 'ct-pill-error',
+        dotColor: '#B53636',
+        modeLabel: 'LAST KNOWN SNAPSHOT',
       };
     case 'SLIGHTLY_STALE':
       return {
         text: 'SLIGHTLY STALE · 2–5M',
         cls: 'ct-pill-warning',
         dotColor: '#9A5B13',
-        modeLabel: 'RECENT CACHE',
+        modeLabel: 'RECENT TELEMETRY',
       };
     case 'ESTIMATED':
       return {
@@ -81,19 +100,13 @@ function getFreshnessVisuals(tier?: FreshnessTier): {
         dotColor: '#9A5B13',
         modeLabel: 'ESTIMATED CORRIDOR',
       };
-    case 'BLACKOUT':
-      return {
-        text: 'BLACKOUT · >15M',
-        cls: 'ct-pill-error',
-        dotColor: '#B53636',
-        modeLabel: 'LAST KNOWN SNAPSHOT',
-      };
+    case 'FRESH':
     default:
       return {
-        text: 'SCHEDULED',
-        cls: 'ct-pill-neutral',
+        text: 'FRESH · LIVE',
+        cls: 'ct-pill-success',
         dotColor: '#236B4E',
-        modeLabel: 'AWAITING LIVE PING',
+        modeLabel: 'LIVE TELEMETRY',
       };
   }
 }
@@ -112,7 +125,12 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
   onOpenShare,
   onOpenOfflineCard,
 }) => {
-  if (!journey) {
+  const baselineRisk = useMemo(
+    () => (journey ? buildBaselineRiskFromSchedule(journey) : null),
+    [journey]
+  );
+
+  if (!journey || !baselineRisk) {
     return (
       <div className="ct-stack-lg">
         <header className="ct-page-header">
@@ -136,33 +154,54 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
     );
   }
 
-  const vis = getRiskVisuals(risk);
-  const freshness = getFreshnessVisuals(risk?.freshnessTier);
+  // Prefer live/simulated risk from backend/simulator; otherwise fall back cleanly to distinct schedule baseline
+  const hasLiveOrSimTelemetry = Boolean(
+    risk &&
+      (risk.showAsLive ||
+        risk.freshnessTier === 'FRESH' ||
+        risk.freshnessTier === 'SLIGHTLY_STALE' ||
+        risk.freshnessTier === 'BLACKOUT' ||
+        risk.inboundDelayMinutes > 0 ||
+        (risk.fogSeverity && risk.fogSeverity !== 'NONE'))
+  );
+
+  const effectiveRisk: JourneyRisk = risk ?? baselineRisk;
+  const vis = getRiskVisuals(effectiveRisk);
+  const freshness = getFreshnessVisuals(effectiveRisk, hasLiveOrSimTelemetry);
+
   const leg1 = journey.legs[0];
   const leg2 = journey.legs[1];
-  const isConnecting = journey.legs.length >= 2;
+  const isConnecting = journey.legs.length >= 2 && Boolean(leg2);
 
   const stn1 = leg1?.fromStationCode || journey.originStationCode;
   const stn2 = isConnecting
     ? leg1?.toStationCode || leg2?.fromStationCode || 'HUB'
     : leg1?.toStationCode || journey.destinationStationCode;
-  const stn3 = isConnecting ? leg2?.toStationCode || journey.destinationStationCode : null;
+  const stn3 = isConnecting
+    ? leg2?.toStationCode || journey.destinationStationCode
+    : null;
+
+  const leg1Km = haversineKm(stn1, stn2);
+  const leg2Km = stn3 ? haversineKm(stn2, stn3) : 0;
 
   const activeTier1Alert = alerts.find((a) => {
     const st = a.state || a.status;
     return st === 'OPEN' || st === 'SEEN' || st === 'ESCALATED';
   });
 
-  const delayMin = risk?.inboundDelayMinutes ?? 0;
-  const bufferMin = risk?.projectedBufferMinutes ?? 16;
-  const walkMin = risk?.requiredTransferMinutes ?? 10;
-  const fogActive = Boolean(risk?.fogSeverity && risk.fogSeverity !== 'NONE');
+  const delayMin = effectiveRisk.inboundDelayMinutes ?? 0;
+  const bufferMin = effectiveRisk.projectedBufferMinutes ?? baselineRisk.projectedBufferMinutes;
+  const walkMin = effectiveRisk.requiredTransferMinutes || baselineRisk.requiredTransferMinutes;
 
-  // Position train along leg 1 segment (x: 70 -> 410 if connecting, else 70 -> 610)
-  const segEndX = isConnecting ? 410 : 610;
-  const progress = Math.min(0.86, Math.max(0.28, 0.72 - Math.min(delayMin, 35) / 100));
-  const trainX = 70 + (segEndX - 70) * progress;
-  const trainY = isConnecting ? 130 + (205 - 130) * progress : 150;
+  // Proportional train progress along leg 1 (slows down cleanly under delay)
+  const progress = Math.min(0.86, Math.max(0.24, 0.72 - Math.min(delayMin, 40) / 100));
+
+  const arrivalTimeDisplay = formatUtcHhMm(
+    effectiveRisk.projectedArrivalA1 || leg1?.scheduledArrival || baselineRisk.projectedArrivalA1
+  );
+  const depTargetTimeDisplay = formatUtcHhMm(
+    leg2?.scheduledDeparture || leg1?.scheduledArrival || baselineRisk.projectedDepartureD2
+  );
 
   return (
     <div className="ct-stack-md">
@@ -173,6 +212,9 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
             {leg1?.trainNo}
             {leg2 ? ` → ${leg2.trainNo}` : ''}
           </span>
+          <span className="ct-mono-sm ct-muted">
+            · {leg1Km + leg2Km} km
+          </span>
         </div>
         {journey.status === 'RECOVERING' && (
           <span className="ct-pill ct-pill-terracotta">
@@ -182,7 +224,7 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
       </header>
 
       {/* Tier-1 Warning Banner when survival < 60% */}
-      {risk && risk.survivalPercentage < 60 && (
+      {effectiveRisk.survivalPercentage < 60 && (
         <section
           aria-label="Connection disruption alert"
           className="ct-banner ct-banner-error ct-banner-split"
@@ -226,7 +268,7 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
         </section>
       )}
 
-      {/* Cockpit Grid: Cartographic Map (7 cols) + Connection Intelligence (5 cols) */}
+      {/* Cockpit Grid: Real Geographic Map (7 cols) + Connection Intelligence (5 cols) */}
       <div className="ct-cockpit-grid">
         <section aria-label="Live railway route map" className="ct-card ct-map-panel">
           <div className="ct-card-head">
@@ -239,183 +281,19 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
               <span className="ct-mono-sm">{freshness.modeLabel}</span>
             </div>
             <span className="ct-mono-sm ct-muted">
-              {risk?.evaluatedAt
-                ? `${risk.evaluatedAt.slice(11, 16)} UTC`
+              {hasLiveOrSimTelemetry && effectiveRisk.evaluatedAt
+                ? `${effectiveRisk.evaluatedAt.slice(11, 16)} UTC`
                 : t.journey.awaitingTelemetry}
             </span>
           </div>
 
-          <div className="ct-map-frame">
-            <svg
-              viewBox="0 0 680 268"
-              className="ct-svg-block"
-              role="img"
-              aria-label={`Railway corridor map ${journey.title || ''}`}
-            >
-              <defs>
-                <pattern
-                  id="ct-grid-light"
-                  width="34"
-                  height="34"
-                  patternUnits="userSpaceOnUse"
-                >
-                  <path
-                    d="M 34 0 L 0 0 0 34"
-                    fill="none"
-                    stroke="#E5E1D6"
-                    strokeWidth="1"
-                  />
-                </pattern>
-              </defs>
-              <rect width="680" height="268" fill="#FAF9F5" />
-              <rect width="680" height="268" fill="url(#ct-grid-light)" />
-
-              {fogActive && (
-                <>
-                  <ellipse
-                    cx="260"
-                    cy="158"
-                    rx="94"
-                    ry="34"
-                    fill="#9A5B13"
-                    fillOpacity="0.11"
-                    stroke="#9A5B13"
-                    strokeOpacity="0.45"
-                    strokeDasharray="4 4"
-                  />
-                  <text x="260" y="114" textAnchor="middle" className="ct-svg-mono-amber">
-                    FOG CORRIDOR · {risk?.fogSeverity}
-                  </text>
-                </>
-              )}
-
-              {isConnecting ? (
-                <>
-                  {/* Upcoming Leg 2 */}
-                  <path
-                    d="M 410 205 L 620 72"
-                    fill="none"
-                    stroke="#767268"
-                    strokeWidth="2.5"
-                    strokeDasharray="6 5"
-                  />
-                  {/* Remaining Leg 1 */}
-                  <path
-                    d={`M ${trainX} ${trainY} L 410 205`}
-                    fill="none"
-                    stroke={vis.stroke}
-                    strokeWidth="3.5"
-                    strokeLinecap="round"
-                  />
-                  {/* Completed Leg 1 */}
-                  <path
-                    d={`M 70 130 L ${trainX} ${trainY}`}
-                    fill="none"
-                    stroke="#191918"
-                    strokeWidth="4"
-                    strokeLinecap="round"
-                  />
-                </>
-              ) : (
-                <>
-                  <path
-                    d={`M ${trainX} 150 L 610 150`}
-                    fill="none"
-                    stroke={vis.stroke}
-                    strokeWidth="3.5"
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d={`M 70 150 L ${trainX} 150`}
-                    fill="none"
-                    stroke="#191918"
-                    strokeWidth="4"
-                    strokeLinecap="round"
-                  />
-                </>
-              )}
-
-              {/* Origin */}
-              <circle
-                cx="70"
-                cy={isConnecting ? 130 : 150}
-                r="5.5"
-                fill="#FAF9F5"
-                stroke="#191918"
-                strokeWidth="2.5"
-              />
-              <text
-                x="70"
-                y={isConnecting ? 112 : 132}
-                textAnchor="middle"
-                className="ct-svg-stn"
-              >
-                {stn1}
-              </text>
-
-              {isConnecting ? (
-                <>
-                  <circle
-                    cx="410"
-                    cy="205"
-                    r="8"
-                    fill="#FAF9F5"
-                    stroke={vis.stroke}
-                    strokeWidth="2.5"
-                  />
-                  <circle cx="410" cy="205" r="3" fill={vis.stroke} />
-                  <text x="410" y="232" textAnchor="middle" className="ct-svg-stn">
-                    {stn2} · INTERCHANGE
-                  </text>
-
-                  <circle
-                    cx="620"
-                    cy="72"
-                    r="6"
-                    fill="#F2EFE9"
-                    stroke="#191918"
-                    strokeWidth="2"
-                  />
-                  <text x="620" y="54" textAnchor="middle" className="ct-svg-stn">
-                    {stn3}
-                  </text>
-                </>
-              ) : (
-                <>
-                  <circle
-                    cx="610"
-                    cy="150"
-                    r="6"
-                    fill="#F2EFE9"
-                    stroke="#191918"
-                    strokeWidth="2"
-                  />
-                  <text x="610" y="132" textAnchor="middle" className="ct-svg-stn">
-                    {stn2}
-                  </text>
-                </>
-              )}
-
-              {/* Live Train Marker */}
-              <g transform={`translate(${trainX}, ${trainY})`}>
-                <circle cx="0" cy="0" r="11" fill="#B85D3B" fillOpacity="0.22" />
-                <circle cx="0" cy="0" r="6" fill="#B85D3B" stroke="#FFFFFF" strokeWidth="2" />
-                <rect
-                  x="-36"
-                  y="-30"
-                  width="72"
-                  height="18"
-                  rx="4"
-                  fill="#FFFFFF"
-                  stroke="#B85D3B"
-                  strokeWidth="1.2"
-                />
-                <text x="0" y="-18" textAnchor="middle" className="ct-svg-mono">
-                  {leg1?.trainNo}
-                </text>
-              </g>
-            </svg>
-          </div>
+          <CorridorLeafletMap
+            journey={journey}
+            risk={effectiveRisk}
+            statusColor={vis.stroke}
+            progress={progress}
+            delayMinutes={delayMin}
+          />
 
           <div className="ct-card-head ct-muted">
             <div className="ct-row-wrap">
@@ -456,7 +334,7 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
           <div className="ct-spark-box">
             <div className="ct-card-head">
               <span className="ct-label-md ct-muted">{t.journey.connectionMargin}</span>
-              <span className="ct-mono-sm">{risk?.recommendation ?? 'PROCEED'}</span>
+              <span className="ct-mono-sm">{effectiveRisk.recommendation}</span>
             </div>
             <div className="ct-progress-track">
               <div
@@ -475,7 +353,7 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
                 {leg1?.trainNo} {t.journey.estArr}
               </span>
               <span className="ct-mono-md">
-                {(risk?.projectedArrivalA1 || leg1?.scheduledArrival || '').slice(11, 16) || '--:--'}
+                {arrivalTimeDisplay} UTC
                 {delayMin > 0 ? ` (+${delayMin.toFixed(0)}m)` : ''}
               </span>
             </div>
@@ -483,9 +361,7 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
               <span className="ct-label-sm ct-muted">
                 {leg2 ? `${leg2.trainNo} ${t.journey.dep}` : t.journey.arrivalTarget}
               </span>
-              <span className="ct-mono-md">
-                {(leg2?.scheduledDeparture || leg1?.scheduledArrival || '').slice(11, 16) || '--:--'} UTC
-              </span>
+              <span className="ct-mono-md">{depTargetTimeDisplay} UTC</span>
             </div>
             <div className="ct-metric-tile">
               <span className="ct-label-sm ct-muted">{t.journey.transferWalk}</span>
