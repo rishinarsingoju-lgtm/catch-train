@@ -385,6 +385,8 @@ def _build_latest_risk_item(
     fog_severity: str,
     correlation_id: str,
     source_detail_type: str,
+    telemetry_source: str,
+    is_simulated: bool,
     evaluated_at_epoch_ms: int,
     now_iso: str,
     ttl_epoch: int,
@@ -409,6 +411,8 @@ def _build_latest_risk_item(
         "evaluatedAt": result.evaluated_at,
         "evaluatedAtEpochMs": evaluated_at_epoch_ms,
         "sourceDetailType": source_detail_type,
+        "telemetrySource": telemetry_source,
+        "isSimulated": is_simulated,
         "overallRiskLevel": result.risk_level,
         "survivalProbability": result.survival_probability,
         "survivalPercentage": result.survival_percentage,
@@ -511,6 +515,13 @@ def _evaluate_journey(
     inbound_delay = float(
         raw_delay if raw_delay is not None else prev_risk.get("inboundDelayMinutes", 0.0)
     )
+    telemetry_source = str(detail.get("source") or prev_risk.get("telemetrySource") or "UNKNOWN").upper()
+    is_simulated = bool(
+        detail.get("is_simulated")
+        or detail.get("isSimulated")
+        or telemetry_source == "SIM"
+        or str(correlation_id).startswith("sim-")
+    )
     fog_severity = _infer_fog_severity(detail)
     congestion_level = str(detail.get("congestionLevel") or "CLEAR")
 
@@ -561,6 +572,8 @@ def _evaluate_journey(
         fog_severity=fog_severity,
         correlation_id=correlation_id,
         source_detail_type=detail_type,
+        telemetry_source=telemetry_source,
+        is_simulated=is_simulated,
         evaluated_at_epoch_ms=event_epoch_ms,
         now_iso=now_iso,
         ttl_epoch=ttl_epoch,
@@ -592,6 +605,8 @@ def _evaluate_journey(
         "fogSeverity": fog_severity,
         "freshnessTier": result.freshness_tier,
         "showAsLive": result.show_as_live,
+        "telemetrySource": telemetry_source,
+        "isSimulated": is_simulated,
         "factors": risk_item["factors"],
         "recommendation": result.policy.recommendation,
         "triggerDetailType": detail_type,

@@ -83,6 +83,9 @@ export interface JourneyRisk {
   fogSeverity?: string;
   freshnessTier?: FreshnessTier;
   showAsLive?: boolean;
+  telemetrySource?: string;
+  isSimulated?: boolean;
+  correlationId?: string;
   projectedArrivalA1?: string;
   projectedDepartureD2?: string;
   factors?: RiskFactor[];

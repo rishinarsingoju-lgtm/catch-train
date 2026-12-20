@@ -254,11 +254,17 @@ export const CorridorLeafletMap: React.FC<CorridorLeafletMapProps> = ({
       iconAnchor: [12, 12],
     });
 
+    const isSim = Boolean(
+      risk?.isSimulated ||
+        risk?.telemetrySource === 'SIM' ||
+        risk?.correlationId?.startsWith('sim-')
+    );
+    const simTag = isSim ? ' (SIM)' : '';
     const trainLabel = !hasLiveRisk
       ? `${leg1?.trainNo || 'TRAIN'} · Awaiting telemetry`
       : delayMinutes > 0
-        ? `${leg1?.trainNo || 'TRAIN'} · +${Math.round(delayMinutes)}m delay`
-        : `${leg1?.trainNo || 'TRAIN'} · On time`;
+        ? `${leg1?.trainNo || 'TRAIN'} · +${Math.round(delayMinutes)}m delay${simTag}`
+        : `${leg1?.trainNo || 'TRAIN'} · On time${simTag}`;
 
     L.marker(pTrain, { icon: trainIcon, zIndexOffset: 600 })
       .bindTooltip(trainLabel, {

@@ -131,6 +131,15 @@ function getRiskVisuals(risk: JourneyRisk | null): {
   };
 }
 
+function isSimulatedRisk(risk: JourneyRisk | null): boolean {
+  if (!risk) return false;
+  return Boolean(
+    risk.isSimulated ||
+      risk.telemetrySource === 'SIM' ||
+      risk.correlationId?.startsWith('sim-')
+  );
+}
+
 function getFreshnessVisuals(risk: JourneyRisk | null): {
   text: string;
   cls: string;
@@ -139,14 +148,29 @@ function getFreshnessVisuals(risk: JourneyRisk | null): {
 } {
   if (!risk) {
     return {
-      text: 'AWAITING LIVE TELEMETRY',
+      text: 'AWAITING TELEMETRY',
       cls: 'ct-pill-neutral',
       dotColor: '#5E5B54',
-      modeLabel: 'GEOGRAPHIC CORRIDOR',
+      modeLabel: 'NO TELEMETRY YET',
     };
   }
 
+  const simulated = isSimulatedRisk(risk);
   const tier: FreshnessTier | undefined = risk.freshnessTier;
+  if (simulated) {
+    return {
+      text: tier === 'BLACKOUT' ? 'SIMULATED · BLACKOUT' : 'SIMULATED · DEMO',
+      cls: tier === 'BLACKOUT' ? 'ct-pill-error' : 'ct-pill-warning',
+      dotColor: tier === 'BLACKOUT' ? '#B53636' : '#9A5B13',
+      modeLabel: 'SIMULATED TELEMETRY',
+    };
+  }
+
+  const sourceTag =
+    risk.telemetrySource && risk.telemetrySource !== 'UNKNOWN'
+      ? risk.telemetrySource
+      : 'FEED';
+
   switch (tier) {
     case 'BLACKOUT':
       return {
@@ -160,24 +184,22 @@ function getFreshnessVisuals(risk: JourneyRisk | null): {
         text: 'SLIGHTLY STALE · 2–5M',
         cls: 'ct-pill-warning',
         dotColor: '#9A5B13',
-        modeLabel: 'RECENT TELEMETRY',
+        modeLabel: `RECENT ${sourceTag}`,
       };
     case 'ESTIMATED':
       return {
         text: 'ESTIMATED · 5–15M',
         cls: 'ct-pill-warning',
         dotColor: '#9A5B13',
-        modeLabel: 'ESTIMATED CORRIDOR',
+        modeLabel: `ESTIMATED ${sourceTag}`,
       };
     case 'FRESH':
     default:
       return {
-        text: risk.showAsLive || risk.freshnessTier === 'FRESH'
-          ? 'FRESH · LIVE'
-          : 'LIVE EVALUATION',
+        text: `LIVE · ${sourceTag}`,
         cls: 'ct-pill-success',
         dotColor: '#236B4E',
-        modeLabel: 'LIVE TELEMETRY',
+        modeLabel: `LIVE ${sourceTag}`,
       };
   }
 }
@@ -282,11 +304,20 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
             · {leg1Km + leg2Km} km
           </span>
         </div>
-        {journey.status === 'RECOVERING' && (
-          <span className="ct-pill ct-pill-terracotta">
-            {t.journey.recoveringBadge}
-          </span>
-        )}
+        <div className="ct-row-wrap">
+          {journey.status === 'RECOVERING' && (
+            <span className="ct-pill ct-pill-terracotta">
+              {t.journey.recoveringBadge}
+            </span>
+          )}
+          <button
+            type="button"
+            className="ct-btn ct-btn-secondary ct-btn-sm"
+            onClick={onGoHome}
+          >
+            New Journey
+          </button>
+        </div>
       </header>
 
       {/* Tier-1 Warning Banner only when real AWS risk < 60% */}

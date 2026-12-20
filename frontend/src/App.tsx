@@ -163,7 +163,7 @@ export const App: React.FC = () => {
       });
   }, [refreshJourneyState]);
 
-  // Battery Saver (15s vs 60s) periodic refresh when a journey is active
+  // Battery Saver (15s vs 30s) periodic refresh when a journey is active
   useEffect(() => {
     if (!journey) return;
     const intervalMs = preferences.batterySaver ? 15000 : 30000;
@@ -172,6 +172,14 @@ export const App: React.FC = () => {
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [journey, preferences.batterySaver, refreshJourneyState]);
+
+  // Refresh state cleanly whenever navigating to Journey or Alerts tab
+  useEffect(() => {
+    if (!journey) return;
+    if (route === 'journey' || route === 'alerts') {
+      void refreshJourneyState(journey.journeyId).catch(() => undefined);
+    }
+  }, [route, journey?.journeyId, refreshJourneyState]);
 
   const openPlanBModal = useCallback(
     async (journeyId: string) => {
@@ -229,6 +237,10 @@ export const App: React.FC = () => {
     if (!journey) return;
     setRunningScenario(scenario);
     setErrorMsg(null);
+    const prevEval = risk?.evaluatedAt ?? '';
+    const prevCorr = risk?.correlationId ?? '';
+    const prevAlertCount = alerts.length;
+
     try {
       await runSimulator({
         scenario,
@@ -237,7 +249,27 @@ export const App: React.FC = () => {
         serviceDate: journey.legs[0]?.serviceDate,
         steps: 8,
       });
-      await refreshJourneyState(journey.journeyId);
+
+      // Poll briefly while EventBridge processes simulator -> connection-risk -> alert-lifecycle
+      for (const delayMs of [1200, 1500, 2000, 2500]) {
+        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+        const [detail, alertList] = await Promise.all([
+          getJourney(journey.journeyId),
+          listJourneyAlerts(journey.journeyId),
+        ]);
+        setJourney(detail.journey);
+        setRisk(detail.latestRisk);
+        setAlerts(alertList);
+        persistSnapshot(detail.journey, detail.latestRisk, alternatives);
+
+        const r = detail.latestRisk;
+        const riskChanged = Boolean(
+          r && (r.evaluatedAt !== prevEval || r.correlationId !== prevCorr)
+        );
+        if (riskChanged && (alertList.length !== prevAlertCount || r!.survivalPercentage >= 85)) {
+          break;
+        }
+      }
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Simulator run failed.'
