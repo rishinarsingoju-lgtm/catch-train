@@ -1,9 +1,5 @@
-import React, { useMemo } from 'react';
-import {
-  buildBaselineRiskFromSchedule,
-  formatUtcHhMm,
-  haversineKm,
-} from '../data/stationsGeo';
+import React from 'react';
+import { formatUtcHhMm, haversineKm } from '../data/stationsGeo';
 import type { Translations } from '../i18n';
 import type { AlertItem, FreshnessTier, Journey, JourneyRisk } from '../types';
 import { CorridorLeafletMap } from './CorridorLeafletMap';
@@ -23,18 +19,30 @@ interface MyJourneyViewProps {
   onOpenOfflineCard: () => void;
 }
 
-function getRiskVisuals(risk: JourneyRisk): {
-  pct: number;
+function getRiskVisuals(risk: JourneyRisk | null): {
+  pctText: string;
+  barPct: number;
   label: string;
   stroke: string;
   badgeCls: string;
   numberCls: string;
 } {
+  if (!risk) {
+    return {
+      pctText: '—',
+      barPct: 0,
+      label: 'AWAITING LIVE TELEMETRY',
+      stroke: '#5E5B54',
+      badgeCls: 'ct-pill-neutral',
+      numberCls: 'ct-muted',
+    };
+  }
   const pct = Math.round(risk.survivalPercentage);
   const level = risk.overallRiskLevel;
   if (level === 'MISSED' || level === 'CRITICAL' || level === 'HIGH_RISK' || pct < 60) {
     return {
-      pct,
+      pctText: `${pct}%`,
+      barPct: Math.min(100, Math.max(4, pct)),
       label: level.replace(/_/g, ' '),
       stroke: '#B53636',
       badgeCls: 'ct-pill-error',
@@ -43,7 +51,8 @@ function getRiskVisuals(risk: JourneyRisk): {
   }
   if (level === 'CAUTION' || pct < 85) {
     return {
-      pct,
+      pctText: `${pct}%`,
+      barPct: Math.min(100, Math.max(4, pct)),
       label: 'CAUTION',
       stroke: '#9A5B13',
       badgeCls: 'ct-pill-warning',
@@ -51,7 +60,8 @@ function getRiskVisuals(risk: JourneyRisk): {
     };
   }
   return {
-    pct,
+    pctText: `${pct}%`,
+    barPct: Math.min(100, Math.max(4, pct)),
     label: 'ON TRACK',
     stroke: '#236B4E',
     badgeCls: 'ct-pill-success',
@@ -59,21 +69,18 @@ function getRiskVisuals(risk: JourneyRisk): {
   };
 }
 
-function getFreshnessVisuals(
-  risk: JourneyRisk,
-  hasLiveOrSimTelemetry: boolean
-): {
+function getFreshnessVisuals(risk: JourneyRisk | null): {
   text: string;
   cls: string;
   dotColor: string;
   modeLabel: string;
 } {
-  if (!hasLiveOrSimTelemetry) {
+  if (!risk) {
     return {
-      text: 'SCHEDULED · ESTIMATED',
+      text: 'AWAITING LIVE TELEMETRY',
       cls: 'ct-pill-neutral',
       dotColor: '#5E5B54',
-      modeLabel: 'SCHEDULED CORRIDOR',
+      modeLabel: 'GEOGRAPHIC CORRIDOR',
     };
   }
 
@@ -103,7 +110,9 @@ function getFreshnessVisuals(
     case 'FRESH':
     default:
       return {
-        text: 'FRESH · LIVE',
+        text: risk.showAsLive || risk.freshnessTier === 'FRESH'
+          ? 'FRESH · LIVE'
+          : 'LIVE EVALUATION',
         cls: 'ct-pill-success',
         dotColor: '#236B4E',
         modeLabel: 'LIVE TELEMETRY',
@@ -125,12 +134,7 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
   onOpenShare,
   onOpenOfflineCard,
 }) => {
-  const baselineRisk = useMemo(
-    () => (journey ? buildBaselineRiskFromSchedule(journey) : null),
-    [journey]
-  );
-
-  if (!journey || !baselineRisk) {
+  if (!journey) {
     return (
       <div className="ct-stack-lg">
         <header className="ct-page-header">
@@ -154,20 +158,8 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
     );
   }
 
-  // Prefer live/simulated risk from backend/simulator; otherwise fall back cleanly to distinct schedule baseline
-  const hasLiveOrSimTelemetry = Boolean(
-    risk &&
-      (risk.showAsLive ||
-        risk.freshnessTier === 'FRESH' ||
-        risk.freshnessTier === 'SLIGHTLY_STALE' ||
-        risk.freshnessTier === 'BLACKOUT' ||
-        risk.inboundDelayMinutes > 0 ||
-        (risk.fogSeverity && risk.fogSeverity !== 'NONE'))
-  );
-
-  const effectiveRisk: JourneyRisk = risk ?? baselineRisk;
-  const vis = getRiskVisuals(effectiveRisk);
-  const freshness = getFreshnessVisuals(effectiveRisk, hasLiveOrSimTelemetry);
+  const vis = getRiskVisuals(risk);
+  const freshness = getFreshnessVisuals(risk);
 
   const leg1 = journey.legs[0];
   const leg2 = journey.legs[1];
@@ -189,19 +181,29 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
     return st === 'OPEN' || st === 'SEEN' || st === 'ESCALATED';
   });
 
-  const delayMin = effectiveRisk.inboundDelayMinutes ?? 0;
-  const bufferMin = effectiveRisk.projectedBufferMinutes ?? baselineRisk.projectedBufferMinutes;
-  const walkMin = effectiveRisk.requiredTransferMinutes || baselineRisk.requiredTransferMinutes;
+  const delayMin = risk?.inboundDelayMinutes ?? 0;
+  const progress = risk
+    ? Math.min(0.86, Math.max(0.24, 0.72 - Math.min(delayMin, 40) / 100))
+    : 0.5;
 
-  // Proportional train progress along leg 1 (slows down cleanly under delay)
-  const progress = Math.min(0.86, Math.max(0.24, 0.72 - Math.min(delayMin, 40) / 100));
+  const estArrText = risk?.projectedArrivalA1
+    ? `${formatUtcHhMm(risk.projectedArrivalA1)} UTC${delayMin > 0 ? ` (+${delayMin.toFixed(0)}m)` : ''}`
+    : '—';
 
-  const arrivalTimeDisplay = formatUtcHhMm(
-    effectiveRisk.projectedArrivalA1 || leg1?.scheduledArrival || baselineRisk.projectedArrivalA1
-  );
-  const depTargetTimeDisplay = formatUtcHhMm(
-    leg2?.scheduledDeparture || leg1?.scheduledArrival || baselineRisk.projectedDepartureD2
-  );
+  const depTargetText = risk?.projectedDepartureD2
+    ? `${formatUtcHhMm(risk.projectedDepartureD2)} UTC`
+    : '—';
+
+  const walkText =
+    risk && risk.requiredTransferMinutes !== undefined
+      ? `${risk.requiredTransferMinutes.toFixed(0)} min`
+      : '—';
+
+  const bufferVal = risk?.projectedBufferMinutes;
+  const bufferText =
+    bufferVal !== undefined
+      ? `${bufferVal >= 0 ? `+${bufferVal.toFixed(0)}` : bufferVal.toFixed(0)} min`
+      : '—';
 
   return (
     <div className="ct-stack-md">
@@ -223,8 +225,8 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
         )}
       </header>
 
-      {/* Tier-1 Warning Banner when survival < 60% */}
-      {effectiveRisk.survivalPercentage < 60 && (
+      {/* Tier-1 Warning Banner only when real AWS risk < 60% */}
+      {risk && risk.survivalPercentage < 60 && (
         <section
           aria-label="Connection disruption alert"
           className="ct-banner ct-banner-error ct-banner-split"
@@ -236,7 +238,7 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
                 {activeTier1Alert?.title || t.journey.connectionAtRisk}
               </strong>
               <span className="ct-pill ct-pill-error-solid ct-mono">
-                {vis.pct}%
+                {vis.pctText}
               </span>
             </div>
             <p className="ct-body-md">
@@ -281,15 +283,15 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
               <span className="ct-mono-sm">{freshness.modeLabel}</span>
             </div>
             <span className="ct-mono-sm ct-muted">
-              {hasLiveOrSimTelemetry && effectiveRisk.evaluatedAt
-                ? `${effectiveRisk.evaluatedAt.slice(11, 16)} UTC`
+              {risk?.evaluatedAt
+                ? `${risk.evaluatedAt.slice(11, 16)} UTC`
                 : t.journey.awaitingTelemetry}
             </span>
           </div>
 
           <CorridorLeafletMap
             journey={journey}
-            risk={effectiveRisk}
+            risk={risk}
             statusColor={vis.stroke}
             progress={progress}
             delayMinutes={delayMin}
@@ -309,9 +311,11 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
               </span>
             </div>
             <span className="ct-mono-sm">
-              {delayMin > 0
-                ? `+${delayMin.toFixed(0)} ${t.journey.delaySuffix}`
-                : t.journey.onSchedule}
+              {!risk
+                ? 'Awaiting telemetry'
+                : delayMin > 0
+                  ? `+${delayMin.toFixed(0)} ${t.journey.delaySuffix}`
+                  : t.journey.onSchedule}
             </span>
           </div>
         </section>
@@ -327,20 +331,22 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
           </div>
 
           <div className="ct-prob-row">
-            <span className={`ct-display-lg ct-mono ${vis.numberCls}`}>{vis.pct}%</span>
+            <span className={`ct-display-lg ct-mono ${vis.numberCls}`}>{vis.pctText}</span>
             <span className={`ct-pill ${vis.badgeCls}`}>{vis.label}</span>
           </div>
 
           <div className="ct-spark-box">
             <div className="ct-card-head">
               <span className="ct-label-md ct-muted">{t.journey.connectionMargin}</span>
-              <span className="ct-mono-sm">{effectiveRisk.recommendation}</span>
+              <span className="ct-mono-sm">
+                {risk?.recommendation ?? 'AWAITING TELEMETRY'}
+              </span>
             </div>
             <div className="ct-progress-track">
               <div
                 className="ct-progress-fill"
                 style={{
-                  width: `${Math.min(100, Math.max(4, vis.pct))}%`,
+                  width: `${vis.barPct}%`,
                   backgroundColor: vis.stroke,
                 }}
               />
@@ -352,27 +358,30 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
               <span className="ct-label-sm ct-muted">
                 {leg1?.trainNo} {t.journey.estArr}
               </span>
-              <span className="ct-mono-md">
-                {arrivalTimeDisplay} UTC
-                {delayMin > 0 ? ` (+${delayMin.toFixed(0)}m)` : ''}
-              </span>
+              <span className="ct-mono-md">{estArrText}</span>
             </div>
             <div className="ct-metric-tile">
               <span className="ct-label-sm ct-muted">
                 {leg2 ? `${leg2.trainNo} ${t.journey.dep}` : t.journey.arrivalTarget}
               </span>
-              <span className="ct-mono-md">{depTargetTimeDisplay} UTC</span>
+              <span className="ct-mono-md">{depTargetText}</span>
             </div>
             <div className="ct-metric-tile">
               <span className="ct-label-sm ct-muted">{t.journey.transferWalk}</span>
-              <span className="ct-mono-md">{walkMin.toFixed(0)} min</span>
+              <span className="ct-mono-md">{walkText}</span>
             </div>
             <div className="ct-metric-tile">
               <span className="ct-label-sm ct-muted">{t.journey.netBuffer}</span>
               <span
-                className={`ct-mono-md ${bufferMin < 0 ? 'ct-crimson' : 'ct-green'}`}
+                className={`ct-mono-md ${
+                  bufferVal === undefined
+                    ? 'ct-muted'
+                    : bufferVal < 0
+                      ? 'ct-crimson'
+                      : 'ct-green'
+                }`}
               >
-                {bufferMin >= 0 ? `+${bufferMin.toFixed(0)}` : bufferMin.toFixed(0)} min
+                {bufferText}
               </span>
             </div>
           </div>
@@ -397,12 +406,18 @@ export const MyJourneyView: React.FC<MyJourneyViewProps> = ({
 
         <button
           type="button"
-          className={`ct-module-card ${vis.pct < 60 ? 'ct-module-alert' : ''}`}
+          className={`ct-module-card ${
+            risk && risk.survivalPercentage < 60 ? 'ct-module-alert' : ''
+          }`}
           onClick={onOpenPlanB}
         >
           <div className="ct-card-head">
             <span className="ct-title-md">{t.journey.planB}</span>
-            <span className={`ct-mono-sm ${vis.pct < 60 ? 'ct-crimson' : 'ct-terracotta'}`}>
+            <span
+              className={`ct-mono-sm ${
+                risk && risk.survivalPercentage < 60 ? 'ct-crimson' : 'ct-terracotta'
+              }`}
+            >
               BACKUP
             </span>
           </div>

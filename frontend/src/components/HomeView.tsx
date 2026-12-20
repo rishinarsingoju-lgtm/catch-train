@@ -1,8 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import {
-  STATIONS_GEO,
-  computeTrainSchedule,
-} from '../data/stationsGeo';
+import { STATIONS_GEO, haversineKm } from '../data/stationsGeo';
 import type { Translations } from '../i18n';
 import type { CreateJourneyPayload } from '../types';
 
@@ -45,34 +42,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
     Boolean(fromCode && t1 && toCode && serviceDate) &&
     (mode === 'single' || Boolean(hubCode && t2));
 
-  // Real haversine + train-specific deterministic schedule & risk estimate
-  const preview = useMemo(() => {
-    if (!isFormComplete) return null;
-    const est = computeTrainSchedule({
-      mode,
-      fromCode,
-      toCode,
-      hubCode,
-      train1No: t1,
-      train2No: t2,
-      serviceDate,
-    });
-    return {
-      ...est,
-      bufferText:
-        mode === 'single'
-          ? 'Direct'
-          : est.netBufferMinutes >= 0
-            ? `+${est.netBufferMinutes}m`
-            : `${est.netBufferMinutes}m`,
-    };
-  }, [isFormComplete, mode, t1, t2, fromCode, hubCode, toCode, serviceDate]);
+  // Real geographic distance summary only (no fabricated probabilities or times)
+  const routeDistanceKm = useMemo(() => {
+    if (!isFormComplete) return 0;
+    if (mode === 'single') {
+      return haversineKm(fromCode, toCode);
+    }
+    return haversineKm(fromCode, hubCode) + haversineKm(hubCode, toCode);
+  }, [isFormComplete, mode, fromCode, hubCode, toCode]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    if (!isFormComplete || !preview) {
+    if (!isFormComplete) {
       setFormError(t.home.errIncomplete);
       return;
     }
@@ -92,8 +75,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             serviceDate,
             fromStationCode: fromCode,
             toStationCode: toCode,
-            scheduledDeparture: preview.leg1DepartureIso,
-            scheduledArrival: preview.leg1ArrivalIso,
+            scheduledDeparture: `${serviceDate}T00:00:00Z`,
+            scheduledArrival: `${serviceDate}T04:00:00Z`,
             platform: '1',
           },
         ],
@@ -116,8 +99,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
           serviceDate,
           fromStationCode: fromCode,
           toStationCode: hubCode,
-          scheduledDeparture: preview.leg1DepartureIso,
-          scheduledArrival: preview.leg1ArrivalIso,
+          scheduledDeparture: `${serviceDate}T00:00:00Z`,
+          scheduledArrival: `${serviceDate}T04:00:00Z`,
           platform: '1',
         },
         {
@@ -126,20 +109,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
           serviceDate,
           fromStationCode: hubCode,
           toStationCode: toCode,
-          scheduledDeparture: preview.leg2DepartureIso || preview.leg1ArrivalIso,
-          scheduledArrival: preview.leg2ArrivalIso || preview.leg1ArrivalIso,
+          scheduledDeparture: `${serviceDate}T05:00:00Z`,
+          scheduledArrival: `${serviceDate}T08:00:00Z`,
           platform: '4',
         },
       ],
     });
   };
-
-  const pillClass =
-    preview?.badgeVariant === 'error'
-      ? 'ct-pill-error'
-      : preview?.badgeVariant === 'warning'
-        ? 'ct-pill-warning'
-        : 'ct-pill-success';
 
   return (
     <div className="ct-stack-lg">
@@ -279,9 +255,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </form>
         </section>
 
-        {/* Right Column: Pre-Booking Connection Analysis */}
+        {/* Right Column: Honest Telemetry Summary (No Fabricated Estimates) */}
         <section aria-label="Pre-booking connection analysis" className="ct-card ct-stack-md">
-          {!preview ? (
+          {!isFormComplete ? (
             <div className="ct-empty-panel">
               <span className="ct-label ct-muted">{t.home.preBookingCheck}</span>
               <h2 className="ct-title-md">{t.home.emptyTitle}</h2>
@@ -294,98 +270,49 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <>
               <div className="ct-card-head">
                 <div className="ct-prob-lockup">
-                  <span className="ct-display-lg ct-mono">{preview.survivalPct}%</span>
+                  <span className="ct-display-lg ct-mono ct-muted">—</span>
                   <div className="ct-stack-xs">
                     <span className="ct-label-sm ct-muted">{t.home.survivalRate}</span>
-                    <span className={`ct-pill ${pillClass}`}>{preview.badge}</span>
+                    <span className="ct-pill ct-pill-neutral ct-mono">
+                      AWAITING LIVE TELEMETRY
+                    </span>
                   </div>
                 </div>
-                <span className="ct-mono-sm ct-muted">
-                  {preview.leg1DistanceKm + preview.leg2DistanceKm} km
-                </span>
+                <span className="ct-mono-sm ct-muted">{routeDistanceKm} km</span>
               </div>
 
               <div className="ct-surface-box ct-stack-xs">
                 <div className="ct-card-head">
                   <span className="ct-label-md">
                     {mode === 'connecting'
-                      ? `${t1} → ${t2}`
-                      : `${t1} ${t.home.direct}`}
+                      ? `${fromCode} (${t1}) → ${hubCode} → ${toCode} (${t2})`
+                      : `${fromCode} (${t1}) → ${toCode}`}
                   </span>
-                  <span className="ct-mono-sm ct-amber">
-                    {mode === 'connecting'
-                      ? `${preview.cutoffHhMm} UTC`
-                      : t.home.direct}
-                  </span>
+                  <span className="ct-mono-sm ct-muted">{serviceDate}</span>
                 </div>
-                <svg
-                  viewBox="0 0 420 92"
-                  className="ct-svg-block"
-                  role="img"
-                  aria-label="Arrival probability distribution curve"
-                >
-                  <line x1="20" y1="70" x2="400" y2="70" stroke="#DEDAD0" strokeWidth="1" />
-                  <path
-                    d="M 30 70 C 80 70, 125 14, 175 14 C 215 14, 245 44, 285 56 L 285 70 Z"
-                    fill="#236B4E"
-                    fillOpacity="0.18"
-                  />
-                  <path
-                    d="M 285 56 C 315 64, 345 69, 390 70 L 285 70 Z"
-                    fill="#B53636"
-                    fillOpacity="0.20"
-                  />
-                  <path
-                    d="M 30 70 C 80 70, 125 14, 175 14 C 225 14, 260 52, 315 64 C 345 69, 370 70, 390 70"
-                    fill="none"
-                    stroke="#191918"
-                    strokeWidth="2"
-                  />
-                  <line
-                    x1="285"
-                    y1="8"
-                    x2="285"
-                    y2="70"
-                    stroke="#9A5B13"
-                    strokeWidth="1.5"
-                    strokeDasharray="4 3"
-                  />
-                  <circle cx="175" cy="14" r="4" fill="#236B4E" />
-                  <text x="175" y="86" textAnchor="middle" className="ct-svg-mono">
-                    Exp {preview.expectedArrivalHhMm}
-                  </text>
-                  <text x="285" y="86" textAnchor="middle" className="ct-svg-mono-amber">
-                    {mode === 'connecting' ? `Cutoff ${preview.cutoffHhMm}` : t.home.direct}
-                  </text>
-                </svg>
+                <p className="ct-body-md ct-muted">
+                  Real arrival projections, transfer buffer, and connection probability will load from the AWS backend once tracking starts or live telemetry arrives.
+                </p>
               </div>
 
               <div className="ct-metrics-4">
                 <div className="ct-metric-tile">
                   <span className="ct-label-sm ct-muted">{t.home.arrival}</span>
-                  <span className="ct-mono-md">{preview.expectedArrivalHhMm}</span>
+                  <span className="ct-mono-md">—</span>
                 </div>
                 <div className="ct-metric-tile">
                   <span className="ct-label-sm ct-muted">{t.home.walk}</span>
-                  <span className="ct-mono-md">{preview.walkMinutes} min</span>
+                  <span className="ct-mono-md">—</span>
                 </div>
                 <div className="ct-metric-tile">
                   <span className="ct-label-sm ct-muted">{t.home.buffer}</span>
-                  <span
-                    className={`ct-mono-md ${
-                      preview.netBufferMinutes < 0 ? 'ct-crimson' : 'ct-green'
-                    }`}
-                  >
-                    {preview.bufferText}
-                  </span>
+                  <span className="ct-mono-md">—</span>
                 </div>
                 <div className="ct-metric-tile">
-                  <span className="ct-label-sm ct-muted">{t.home.fogAvg}</span>
-                  <span className="ct-mono-md">+{preview.fogAvgMinutes}m</span>
+                  <span className="ct-label-sm ct-muted">CORRIDOR</span>
+                  <span className="ct-mono-md">{routeDistanceKm} km</span>
                 </div>
               </div>
-
-              <p className="ct-surface-box ct-body-md ct-muted">{preview.rationale}</p>
             </>
           )}
         </section>

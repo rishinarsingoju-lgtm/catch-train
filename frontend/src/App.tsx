@@ -23,7 +23,6 @@ import { PlanBModal } from './components/PlanBModal';
 import { SettingsView } from './components/SettingsView';
 import { SimFab } from './components/SimFab';
 import { StationAssistModal } from './components/StationAssistModal';
-import { buildBaselineRiskFromSchedule } from './data/stationsGeo';
 import { getTranslations } from './i18n';
 import type {
   AlertItem,
@@ -59,52 +58,6 @@ const BrandMark: React.FC<{ size?: number }> = ({ size = 26 }) => (
     <circle cx="20" cy="18" r="2.5" fill="#FAF9F5" />
   </svg>
 );
-
-function buildSimulatedRiskOverlay(
-  j: Journey,
-  prevRisk: JourneyRisk | null,
-  scenario: SimulatorScenario
-): JourneyRisk {
-  const base = buildBaselineRiskFromSchedule(j);
-  const nowIso = new Date().toISOString().replace('.000Z', 'Z');
-  const walkMin = prevRisk?.requiredTransferMinutes ?? base.requiredTransferMinutes;
-  const schedBuf = base.scheduledBufferMinutes;
-
-  const scenarioMap: Record<
-    SimulatorScenario,
-    { delay: number; fog: string; tier: JourneyRisk['freshnessTier']; pct: number; level: JourneyRisk['overallRiskLevel']; rec: string }
-  > = {
-    NORMAL: { delay: 0, fog: 'NONE', tier: 'FRESH', pct: Math.max(88, base.survivalPercentage), level: 'ON_TRACK', rec: 'PROCEED' },
-    DENSE_FOG: { delay: 36, fog: 'SEVERE', tier: 'FRESH', pct: 34, level: 'HIGH_RISK', rec: 'PREPARE_PLAN_B' },
-    CONGESTION: { delay: 22, fog: 'MODERATE', tier: 'FRESH', pct: 58, level: 'HIGH_RISK', rec: 'MONITOR_CLOSELY' },
-    UNSCHEDULED_HALT: { delay: 48, fog: 'MODERATE', tier: 'FRESH', pct: 18, level: 'CRITICAL', rec: 'ACTIVATE_PLAN_B' },
-    API_BLACKOUT: { delay: 28, fog: 'DENSE', tier: 'SLIGHTLY_STALE', pct: 46, level: 'HIGH_RISK', rec: 'GPS_FALLBACK_ACTIVE' },
-    RECOVERY: { delay: 6, fog: 'LIGHT', tier: 'FRESH', pct: 86, level: 'ON_TRACK', rec: 'PROCEED' },
-  };
-
-  const cfg = scenarioMap[scenario];
-  const baseArrMs = Date.parse(base.projectedArrivalA1 || j.legs[0]?.scheduledArrival || nowIso);
-  const projArrIso = Number.isNaN(baseArrMs)
-    ? nowIso
-    : new Date(baseArrMs + cfg.delay * 60_000).toISOString().replace('.000Z', 'Z');
-
-  return {
-    ...base,
-    evaluatedAt: nowIso,
-    overallRiskLevel: cfg.level,
-    survivalProbability: Number((cfg.pct / 100).toFixed(2)),
-    survivalPercentage: cfg.pct,
-    missProbability: Number((1 - cfg.pct / 100).toFixed(2)),
-    riskScore: 100 - cfg.pct,
-    inboundDelayMinutes: cfg.delay,
-    projectedBufferMinutes: schedBuf - walkMin - cfg.delay,
-    fogSeverity: cfg.fog,
-    freshnessTier: cfg.tier,
-    showAsLive: true,
-    projectedArrivalA1: projArrIso,
-    recommendation: cfg.rec,
-  };
-}
 
 export const App: React.FC = () => {
   const [route, setRoute] = useState<AppRoute>('home');
@@ -276,9 +229,6 @@ export const App: React.FC = () => {
     if (!journey) return;
     setRunningScenario(scenario);
     setErrorMsg(null);
-    const prevEvaluatedAt = risk?.evaluatedAt ?? '';
-    let updatedFromBackend = false;
-
     try {
       await runSimulator({
         scenario,
@@ -287,31 +237,14 @@ export const App: React.FC = () => {
         serviceDate: journey.legs[0]?.serviceDate,
         steps: 8,
       });
-      const [detail, alertList] = await Promise.all([
-        getJourney(journey.journeyId),
-        listJourneyAlerts(journey.journeyId),
-      ]);
-      setJourney(detail.journey);
-      setAlerts(alertList);
-      if (
-        detail.latestRisk &&
-        detail.latestRisk.evaluatedAt !== prevEvaluatedAt
-      ) {
-        setRisk(detail.latestRisk);
-        persistSnapshot(detail.journey, detail.latestRisk, alternatives);
-        updatedFromBackend = true;
-      }
-    } catch {
-      // If remote/local simulator call fails, still update map/risk smoothly in demo overlay
+      await refreshJourneyState(journey.journeyId);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Simulator run failed.'
+      );
+    } finally {
+      setRunningScenario(null);
     }
-
-    if (!updatedFromBackend) {
-      const simulatedRisk = buildSimulatedRiskOverlay(journey, risk, scenario);
-      setRisk(simulatedRisk);
-      persistSnapshot(journey, simulatedRisk, alternatives);
-    }
-
-    setRunningScenario(null);
   };
 
   const handleAckAlert = async (alertId: string) => {

@@ -130,15 +130,18 @@ export const CorridorLeafletMap: React.FC<CorridorLeafletMapProps> = ({
       geo1.lng + (geo2.lng - geo1.lng) * progress,
     ];
 
-    const isDelayedOrRisk =
-      delayMinutes > 0 ||
-      (risk?.overallRiskLevel &&
-        risk.overallRiskLevel !== 'ON_TRACK');
-    const activeSegColor =
-      delayMinutes >= 15 ||
-      risk?.overallRiskLevel === 'HIGH_RISK' ||
-      risk?.overallRiskLevel === 'CRITICAL' ||
-      risk?.overallRiskLevel === 'MISSED'
+    const hasLiveRisk = Boolean(risk);
+    const isDelayedOrRisk = Boolean(
+      hasLiveRisk &&
+        (delayMinutes > 0 ||
+          (risk?.overallRiskLevel && risk.overallRiskLevel !== 'ON_TRACK'))
+    );
+    const activeSegColor = !hasLiveRisk
+      ? '#5E5B54'
+      : delayMinutes >= 15 ||
+          risk?.overallRiskLevel === 'HIGH_RISK' ||
+          risk?.overallRiskLevel === 'CRITICAL' ||
+          risk?.overallRiskLevel === 'MISSED'
         ? '#B53636'
         : isDelayedOrRisk
           ? statusColor
@@ -251,8 +254,9 @@ export const CorridorLeafletMap: React.FC<CorridorLeafletMapProps> = ({
       iconAnchor: [12, 12],
     });
 
-    const trainLabel =
-      delayMinutes > 0
+    const trainLabel = !hasLiveRisk
+      ? `${leg1?.trainNo || 'TRAIN'} · Awaiting telemetry`
+      : delayMinutes > 0
         ? `${leg1?.trainNo || 'TRAIN'} · +${Math.round(delayMinutes)}m delay`
         : `${leg1?.trainNo || 'TRAIN'} · On time`;
 
